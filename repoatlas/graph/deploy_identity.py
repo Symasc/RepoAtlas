@@ -329,6 +329,45 @@ def _copied(
     return None
 
 
+def dockerfile_script(
+    command: UnresolvedRefRecord, dockerfile: str, files: set[str], directories: set[str]
+) -> str | None:
+    """The repository file a Dockerfile's own command runs as a Python script
+    (``python path/to/file.py``), or ``None``.
+
+    The build context is what the Dockerfile's directory or one of its ancestors would be:
+    those under which every copied source this can check exists. Every such context must
+    map the command to the same file.
+    """
+    meta = _meta(command)
+    read = _argv({}, meta)
+    if read is None or not read[0] or not _PYTHON.fullmatch(posixpath.basename(read[0][0])):
+        return None
+    paths = _application(read[0], meta.get("workdir"))
+    if not paths:
+        return None
+    copies = json.loads(meta.get("copies", "[]"))
+    sources = [
+        str(source)
+        for listed, _destination, _line, foreign, _into in copies
+        if not foreign and isinstance(listed, list)
+        for source in listed
+        if not any(char in str(source) for char in "*?[$")
+    ]
+    if not sources:
+        return None
+    found: set[str | None] = set()
+    context = posixpath.dirname(dockerfile)
+    while True:
+        joined = [posixpath.normpath(posixpath.join(context or ".", s)) for s in sources]
+        if all(path == "." or path in files or path in directories for path in joined):
+            found.add(_copied(paths[0], copies, context, files))
+        if not context:
+            break
+        context = posixpath.dirname(context)
+    return found.pop() if len(found) == 1 else None
+
+
 def _origins(names: Iterable[str], ports: Iterable[str]) -> list[str]:
     found: list[str] = []
     for name in names:

@@ -3,10 +3,10 @@
 ``[app.include_router(r, prefix="/api") for r in routers]`` is ``for r in routers:
 app.include_router(r, prefix="/api")``, and goes through the same helpers: same list rule, same
 loop-variable rule, same judgement of the owner, the prefix and the child afterwards. Half of this
-file is what a comprehension is refused for (a filter, a generator, a dynamic or imported
-collection, a variable used twice), and refusing is silent: nothing is mounted, nothing is marked
-unreadable, nothing is stored. The one change to the loop itself is that a literal list read other
-than as a loop's iterable (``routers.pop()``) is no longer unrolled.
+file is what a comprehension is refused for (a filter, a generator, a dynamic collection, an
+imported one that may change, a variable used twice in the call), and refusing is silent: nothing
+is mounted, nothing is marked unreadable, nothing is stored. The one change to the loop itself is
+that a literal list read other than as a loop's iterable (``routers.pop()``) is no longer unrolled.
 """
 
 from __future__ import annotations
@@ -340,21 +340,46 @@ def test_imported_routers_in_a_local_list_are_mounted_across_modules(
     assert _outcome_of(indexed, "more") == NOT_MOUNTED
 
 
-@pytest.mark.parametrize("form", ["comprehension", "loop"])
-def test_an_imported_collection_is_refused(form: str, workspace: Workspace, tmp_path: Path) -> None:
-    routes = _ROUTES + "\nrouters = [users, items]\n"
-    call = 'app.include_router(r, prefix="/api")'
-    mount = f"[{call} for r in routers]" if form == "comprehension" else f"for r in routers: {call}"
-    files = _service(mount, routes)
+_FORMS = {
+    "comprehension": '[app.include_router(r, prefix="/api") for r in routers]',
+    "loop": 'for r in routers: app.include_router(r, prefix="/api")',
+    "concatenated": (
+        'every = [extra] + routers\n[app.include_router(r, prefix="/api") for r in every]'
+    ),
+}
+
+
+def _imported_list(mount: str, routes_tail: str = "") -> dict[str, dict[str, str]]:
+    files = _service(mount, _ROUTES + "\nrouters = [users, items]\n" + routes_tail)
     files["svc"]["src/app.py"] = _app(mount).replace(
-        "from src.routes import extra, items, users", "from src.routes import routers"
+        "from src.routes import extra, items, users", "from src.routes import extra, routers"
     )
+    return files
+
+
+@pytest.mark.parametrize("form", list(_FORMS))
+def test_an_imported_collection_mounts_each_router_its_module_offers(
+    form: str, workspace: Workspace, tmp_path: Path
+) -> None:
+    indexed = build(workspace, tmp_path, _imported_list(_FORMS[form]))
+    expected = {_ME, _CREATE, _MORE} if form == "concatenated" else {_ME, _CREATE}
+    assert served(indexed) == expected
+    [each] = [meta for _, meta in _mount_claims(indexed) if meta.get("each") == "true"]
+    assert (each["module"], each["name"]) == ("src.routes", "routers")
+
+
+@pytest.mark.parametrize(
+    ("app_tail", "routes_tail"),
+    [("routers.append(extra)", ""), ("", "routers.pop()")],
+    ids=["changed-by-the-importer", "changed-by-its-module"],
+)
+def test_an_imported_collection_that_may_change_mounts_nothing(
+    app_tail: str, routes_tail: str, workspace: Workspace, tmp_path: Path
+) -> None:
+    files = _imported_list(_FORMS["comprehension"] + "\n" + app_tail, routes_tail)
     indexed = build(workspace, tmp_path, files)
-    assert _mount_claims(indexed) == []
     assert served(indexed) == set()
-    assert _outcome_of(indexed, "me") == NOT_MOUNTED
-    assert _outcome_of(indexed, "create_item") == NOT_MOUNTED
-    if form == "comprehension":
+    if app_tail:
         app_source = files["svc"]["src/app.py"]
         found = [(line(app_source, "include_router"), "collection-imported")]
         assert _outcomes(app_source) == found
@@ -409,15 +434,14 @@ def test_a_router_rebound_after_the_comprehension_is_not_served() -> None:
     assert [r for r in _claims(source, PYTHON_RECEIVER) if r.target_key == "users"] == []
 
 
-def test_a_loop_variable_shadowing_a_module_name_refuses() -> None:
+def test_a_loop_variable_shadowing_a_module_name_is_its_own() -> None:
     source = (
         HEAD
         + 'router = APIRouter(prefix="/r")\n@router.get("/x")\ndef x(): ...\n'
         + "[app.include_router(router) for router in routers]\n"
     )
-    _nothing_mounted(source)
-    assert [r for r in _claims(source, PYTHON_RECEIVER) if r.target_key == "router"] == []
-    assert _outcomes(source) == [(line(source, "[app.include"), "loop-variable-rebound")]
+    assert _served(source) == {"GET /users/me", "POST /items"}
+    assert _outcomes(source) == [(line(source, "[app.include"), "unrolled")]
 
 
 def test_two_comprehensions_mount_one_router_at_both_prefixes() -> None:
@@ -430,10 +454,7 @@ def test_two_comprehensions_mount_one_router_at_both_prefixes() -> None:
     again = '[app.include_router(r, prefix="/v1") for r in [users]]'
     other = '[app.include_router(r, prefix="/v2") for r in [users]]'
     reused = HEAD + again + "\n" + other + "\n"
-    _nothing_mounted(reused)
-    lines = _all_lines(reused, "[app.include_router")
-    assert _outcomes(reused) == [(n, "loop-variable-rebound") for n in lines]
-    assert len(lines) == 2
+    assert _served(reused) == {"GET /v1/users/me", "GET /v2/users/me"}
 
     both = HEAD + MOUNT + "\napp.include_router(users)\n"
     assert _served(both) == {"GET /users/me", "GET /api/users/me", "POST /api/items"}

@@ -148,8 +148,10 @@ from repoatlas.parsers.http_facts import (
     PYTHON_CLASS_ROUTE,
     PYTHON_CONSTANTS,
     PYTHON_MOUNT,
+    PYTHON_PLACEHOLDERS,
     PYTHON_RECEIVER,
     PYTHON_ROUTE,
+    PYTHON_ROUTER_LISTS,
     PYTHON_SCRIPT,
     STAR_IMPORTS,
     STAR_NAME,
@@ -383,7 +385,6 @@ _COMPREHENSION_MULTIPLE = "multi-generator"
 _COMPREHENSION_ASYNC = "async-comprehension"
 _COMPREHENSION_FILTERED = "conditional-comprehension"
 _COMPREHENSION_TARGET = "unsupported-target"
-_COMPREHENSION_REBOUND = "loop-variable-rebound"
 _COMPREHENSION_IMPORTED = "collection-imported"
 _COMPREHENSION_DYNAMIC = "dynamic-collection"
 _COMPREHENSION_NOT_A_CALL = "not-a-registration"
@@ -1835,6 +1836,8 @@ def _import_table(statements: list[ast.stmt], counts: Counter[str]) -> dict[str,
 
 def _module_ref(node: ast.expr | None, imported: dict[str, _Imported]) -> tuple[str, str] | None:
     """``(module, name)`` for an imported name, or ``module.name`` on an imported module."""
+    if isinstance(node, _EachOf):
+        return None
     if isinstance(node, ast.Name):
         found = imported.get(node.id)
         if found is None or found.attribute is None:
@@ -1856,6 +1859,11 @@ def _child_ref(node: ast.expr | None, imported: dict[str, _Imported]) -> dict[st
     ``head`` is a name imported from a module -- ``users.views.bp`` after ``from pkg import
     users`` -- stating the module, the head's import and the attribute between; the global
     pass serves it only when the packages' export tables prove both steps submodules."""
+    if isinstance(node, _EachOf):
+        found = imported.get(node.id)
+        if found is None or found.attribute is None:
+            return None
+        return {"module": found.module, "name": found.attribute, "each": "true"}
     ref = _module_ref(node, imported)
     if ref is not None:
         return {"module": ref[0], "name": ref[1]}
@@ -1926,26 +1934,97 @@ def _main_guard(statement: ast.stmt) -> bool:
     )
 
 
+class _EachOf(ast.Name):
+    """An element that stands for every element of an imported list: what a loop over
+    ``[users] + routers`` visits after ``users``, when ``routers`` is imported. Only the
+    global pass can read the list, from the module that offers it (:data:`PYTHON_ROUTER_LISTS`).
+    """
+
+
+def _imported_list(element: ast.expr) -> str | None:
+    return element.id if isinstance(element, _EachOf) else None
+
+
+def _each_of(name: ast.Name) -> _EachOf:
+    return ast.copy_location(_EachOf(id=name.id, ctx=ast.Load()), name)
+
+
+def _list_elements(
+    value: ast.expr,
+    found: dict[str, list[ast.expr]],
+    imported: Collection[str],
+    operands: list[ast.Name],
+) -> list[ast.expr] | None:
+    """The elements a list expression holds: a list or tuple display, or ``+`` of such
+    displays, names bound earlier to one, and imported names (each element of the imported
+    list, :class:`_EachOf`), at most :data:`_MAX_CONSTANTS` terms. ``None`` for anything else.
+    The names read are added to ``operands``. A bare name is the same list, not a copy: never
+    read."""
+    if isinstance(value, ast.Name):
+        return None
+    terms: list[ast.expr] = []
+    pending = [value]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Add):
+            pending.extend((node.right, node.left))
+        else:
+            terms.append(node)
+        if len(terms) + len(pending) > _MAX_CONSTANTS:
+            return None
+    elements: list[ast.expr] = []
+    for term in terms:
+        if isinstance(term, (ast.List, ast.Tuple)):
+            elements.extend(term.elts)
+        elif isinstance(term, ast.Name) and term.id in found:
+            elements.extend(found[term.id])
+        elif isinstance(term, ast.Name) and term.id in imported:
+            elements.append(_each_of(term))
+        else:
+            return None
+        if isinstance(term, ast.Name):
+            operands.append(term)
+    return elements
+
+
 def _literal_lists(
-    statements: list[ast.stmt], counts: Counter[str], scope: ast.AST
+    statements: list[ast.stmt],
+    counts: Counter[str],
+    scope: ast.AST,
+    imported: Collection[str] = (),
 ) -> dict[str, list[ast.expr]]:
-    """Names the statements bind, once, to a list or tuple display: ``routers = [a, b]``.
+    """Names the statements bind, once, to a list or tuple display: ``routers = [a, b]``,
+    or to ``+`` of displays and such names: ``routers = [a] + base``. An ``imported`` name is
+    a list too, of one :class:`_EachOf` element: the global pass reads what it holds.
 
     A list the ``scope`` (the module, or the function holding the statements) reads other
-    than as what a loop or a comprehension iterates is not kept: ``routers.pop()``,
-    ``routers[0] = x``, ``alias = routers`` and ``register(routers)`` may all change what
-    the loop would see, so what it would mount is not the display's elements.
+    than as what a loop or a comprehension iterates, or as an operand of such a ``+``, is not
+    kept, nor is a list built from it: ``routers.pop()``, ``routers[0] = x``,
+    ``alias = routers`` and ``register(routers)`` may all change what the loop would see, so
+    what it would mount is not the display's elements.
     """
     found: dict[str, list[ast.expr]] = {}
+    #: Name → the names its list was built from.
+    built_from: dict[str, set[str]] = {}
+    allowed: set[int] = set()
     for statement in statements:
-        if (
+        if not (
             isinstance(statement, ast.Assign)
             and len(statement.targets) == 1
             and isinstance(statement.targets[0], ast.Name)
-            and isinstance(statement.value, (ast.List, ast.Tuple))
             and counts[statement.targets[0].id] == 1
         ):
-            found[statement.targets[0].id] = list(statement.value.elts)
+            continue
+        operands: list[ast.Name] = []
+        elements = _list_elements(statement.value, found, imported, operands)
+        if elements is None:
+            continue
+        found[statement.targets[0].id] = elements
+        built_from[statement.targets[0].id] = {operand.id for operand in operands}
+        allowed.update(id(operand) for operand in operands)
+    for name in imported:
+        # Where a loop reads it, :func:`_loop_elements` places it.
+        found.setdefault(name, [_EachOf(id=name, ctx=ast.Load())])
     if not found:
         return found
     iterated: set[int] = set()
@@ -1957,8 +2036,15 @@ def _literal_lists(
         elif isinstance(node, (ast.For, ast.AsyncFor, ast.comprehension)):
             iterated.add(id(node.iter))
     for name in loads:
-        if id(name) not in iterated:
+        if id(name) not in iterated and id(name) not in allowed:
             found.pop(name.id, None)
+    changed = True
+    while changed:
+        changed = False
+        for name, sources in built_from.items():
+            if name in found and any(source not in found for source in sources):
+                found.pop(name)
+                changed = True
     return found
 
 
@@ -1971,6 +2057,8 @@ def _loop_elements(iterated: ast.expr, lists: dict[str, list[ast.expr]]) -> list
         elements: list[ast.expr] | None = list(iterated.elts)
     elif isinstance(iterated, ast.Name):
         elements = lists.get(iterated.id)
+        if elements is not None and [_imported_list(e) for e in elements] == [iterated.id]:
+            elements = [_each_of(iterated)]
     else:
         elements = None
     if elements is None or any(isinstance(element, ast.Starred) for element in elements):
@@ -2000,7 +2088,6 @@ def _unrolled(call: ast.Call, elements: list[ast.expr]) -> Iterator[ast.Call]:
 
 def _comprehension_loop(
     statement: ast.stmt,
-    counts: Counter[str],
     lists: dict[str, list[ast.expr]],
     imported: dict[str, _Imported],
 ) -> tuple[str, ast.Call | None, list[ast.expr] | None] | None:
@@ -2035,8 +2122,8 @@ def _comprehension_loop(
     target = generator.target
     if not isinstance(target, ast.Name):
         return _COMPREHENSION_TARGET, None, None
-    if counts[target.id] != 1:
-        return _COMPREHENSION_REBOUND, None, None
+    # The variable is the comprehension's own (Python 3): a binding of the name elsewhere is
+    # another variable, and nothing in the comprehension can rebind it.
     iterated = generator.iter
     if isinstance(iterated, ast.Name) and iterated.id in imported and iterated.id not in lists:
         return _COMPREHENSION_IMPORTED, None, None
@@ -2077,7 +2164,7 @@ def _statement_calls(
         if call is not None:
             yield call
             continue
-        found = _comprehension_loop(statement, counts, lists, imported)
+        found = _comprehension_loop(statement, lists, imported)
         if found is not None:
             outcome, mounted, elements = found
             if outcomes is not None:
@@ -2328,6 +2415,11 @@ class PythonHttp:
         self._sub_owners: set[str] = set()
         #: Module-level names bound once to a list or tuple display.
         self._lists: dict[str, list[ast.expr]] = {}
+        #: Name → line of a module-level list assignment, for the lists the module offers.
+        self._list_lines: dict[str, int] = {}
+        #: Module-level names bound once, to ``None``: whatever they hold at run time, other
+        #: code assigns. Offered so a route on one reads as that, not as an unknown name.
+        self._placeholders: dict[str, int] = {}
         #: Client objects whose binding is lexical, by their one name.
         self._clients: dict[str, _ClientInstance] = {}
         #: ``self.attr.method(...)`` call → the client a class's ``__init__`` binds there.
@@ -2435,7 +2527,10 @@ class PythonHttp:
                 for local in _bound_names(statement):
                     if local in self._imported:
                         self._positions[local] = _position(statement)
-        self._lists = _literal_lists(tree.body, counts, tree)
+        self._lists = _literal_lists(tree.body, counts, tree, self._imported)
+        for statement in tree.body:
+            if isinstance(statement, ast.Assign) and isinstance(statement.targets[0], ast.Name):
+                self._list_lines.setdefault(statement.targets[0].id, statement.lineno)
         for statement in tree.body:
             if isinstance(statement, ast.ImportFrom) and statement.module == "functools":
                 self._functools.update(
@@ -3226,7 +3321,11 @@ class PythonHttp:
         prefix_name: str,
     ) -> None:
         argument = _argument(call, 0, parameter)
-        child = self._receivers.get(argument.id) if isinstance(argument, ast.Name) else None
+        child = (
+            self._receivers.get(argument.id)
+            if isinstance(argument, ast.Name) and not isinstance(argument, _EachOf)
+            else None
+        )
         if child is None:
             found = _child_ref(argument, self._imported)
             if found is not None:
@@ -3361,7 +3460,7 @@ class PythonHttp:
             imported.update(_import_table(function.body, counts))
             built = self._function_applications(function, counts)
             lists = {name: found for name, found in self._lists.items() if not counts[name]}
-            lists.update(_literal_lists(function.body, counts, function))
+            lists.update(_literal_lists(function.body, counts, function, imported))
             for call in _statement_calls(
                 function.body, counts, lists, imported, self.comprehension_outcomes
             ):
@@ -3629,7 +3728,7 @@ class PythonHttp:
             return {}
         imported = {name: found for name, found in self._imported.items() if not counts[name]}
         lists = {name: found for name, found in self._lists.items() if not counts[name]}
-        lists.update(_literal_lists(function.body, counts, function))
+        lists.update(_literal_lists(function.body, counts, function, imported))
         aliases: dict[str, str] = {}
         for statement in function.body:
             if (
@@ -4213,6 +4312,8 @@ class PythonHttp:
             default = self._env_default(value) if value is not None else None
             if default is not None and counts[name] == 1:
                 self._env_defaults[name] = (default, statement.lineno)
+            if isinstance(value, ast.Constant) and value.value is None and counts[name] == 1:
+                self._placeholders.setdefault(name, statement.lineno)
 
     def _read_values(self, tree: ast.Module, counts: Counter[str]) -> None:
         """Module constants composed from literals and other names, in execution order.
@@ -4815,6 +4916,34 @@ class PythonHttp:
                     role=PYTHON_SCRIPT,
                 )
             )
+        placeholders = sorted((line, name) for name, line in self._placeholders.items())
+        placeholders = placeholders[:_MAX_CONSTANTS]
+        if placeholders:
+            found.append(
+                pending_reference(
+                    EdgeType.REFERENCES,
+                    EntityType.CONFIG,
+                    PYTHON_PLACEHOLDERS,
+                    placeholders[0][0],
+                    placeholders[-1][0],
+                    role=PYTHON_PLACEHOLDERS,
+                    names=json.dumps(sorted(name for _, name in placeholders)),
+                )
+            )
+        lists = self._offered_lists()
+        if lists:
+            lines = [self._list_lines[name] for name in lists]
+            found.append(
+                pending_reference(
+                    EdgeType.REFERENCES,
+                    EntityType.CONFIG,
+                    PYTHON_ROUTER_LISTS,
+                    min(lines),
+                    max(lines),
+                    role=PYTHON_ROUTER_LISTS,
+                    lists=json.dumps(lists, sort_keys=True),
+                )
+            )
         offered = sorted(
             (line, name, value)
             for name, (value, line) in self._constants.items()
@@ -4842,6 +4971,35 @@ class PythonHttp:
                 )
             )
         return found
+
+    def _offered_lists(self) -> dict[str, list[list[str | None]]]:
+        """The module-level router lists another module may mount each element of: every
+        element this module's own router or blueprint, or a name imported from another module,
+        as ``[module, name]``; the first :data:`_MAX_CONSTANTS` in line order, of at most as
+        many elements."""
+        offered: dict[str, list[list[str | None]]] = {}
+        for name in sorted(self._lists, key=lambda name: self._list_lines.get(name, 0)):
+            elements = self._lists[name]
+            if name not in self._list_lines or not elements or len(elements) > _MAX_CONSTANTS:
+                continue
+            entries: list[list[str | None]] = []
+            for element in elements:
+                ref = _module_ref(element, self._imported)
+                if ref is not None and isinstance(element, ast.Name):
+                    entries.append([ref[0], ref[1]])
+                elif (
+                    isinstance(element, ast.Name)
+                    and not isinstance(element, _EachOf)
+                    and element.id in self._receivers
+                ):
+                    entries.append([None, element.id])
+                else:
+                    break
+            else:
+                offered[name] = entries
+            if len(offered) == _MAX_CONSTANTS:
+                break
+        return offered
 
     def _offered_values(self) -> list[tuple[int, str, list[object]]]:
         """The composed constants another module may read, as (line, name, entry), by line.

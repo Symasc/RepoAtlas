@@ -130,6 +130,15 @@ HELPER_CALL_ROLE = "python-helper-call"
 #: A module's string constants that could be part of a path or a URL, for the routes and
 #: requests in other modules that import them.
 PYTHON_CONSTANTS = "python-constants"
+#: A module's lists of routers or blueprints, each bound once to a literal display of names and
+#: read nowhere in the module: every element as ``[module, name]`` (``module`` null for the
+#: module's own router). Another module that iterates the imported list to mount each element
+#: (a :data:`PYTHON_MOUNT` with ``each``) mounts these, one hop: never a list of lists.
+PYTHON_ROUTER_LISTS = "python-router-lists"
+#: A module's names bound once, at module level, to ``None``: placeholders other code assigns
+#: at run time. A route declared on one, imported, is refused as such rather than as a name the
+#: module does not declare: which router it is depends on import order, which is not read.
+PYTHON_PLACEHOLDERS = "python-placeholders"
 
 #: A module that runs as a script (``if __name__ == "__main__":``): its directory is
 #: first on the import path of the program it starts.

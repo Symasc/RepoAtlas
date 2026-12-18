@@ -47,6 +47,7 @@ from repoatlas.graph.py_routes import (
     MODULE_UNRESOLVED,
     NOT_DECLARED,
     NOT_MOUNTED,
+    PLACEHOLDER,
     PROMOTED,
     SERVED_HERE,
     UNREADABLE_MOUNT,
@@ -298,6 +299,7 @@ _CODES: Mapping[str, tuple[str, str, str, str, tuple[str, ...]]] = {
     # -- Python routes and class routes -----------------------------------------------------
     "python-module-unresolved": _row(IDENTITY_UNRESOLVED, _L, UNRESOLVED, _NE),
     "python-receiver-not-declared": _row(IDENTITY_UNRESOLVED, _L, UNRESOLVED, _NE),
+    "python-receiver-placeholder": _row(IDENTITY_UNRESOLVED, _L, UNRESOLVED, _NE),
     "python-receiver-kind-mismatch": _row(FRAMEWORK_CONSTRAINT, _L, RESOLVED, _NE),
     "python-path-constant-unresolved": _row(PATH_UNRESOLVED, UNRESOLVED, RESOLVED, _NE),
     CODE_CONSTANT_HOPS: _row(BOUND_REACHED, UNRESOLVED, RESOLVED, _NE, CODE_CONSTANT_HOPS),
@@ -392,6 +394,7 @@ SPEC_CODES = tuple(
 _PYTHON_OUTCOMES = {
     MODULE_UNRESOLVED: "python-module-unresolved",
     NOT_DECLARED: "python-receiver-not-declared",
+    PLACEHOLDER: "python-receiver-placeholder",
     WRONG_KIND: "python-receiver-kind-mismatch",
     CONSTANT_UNRESOLVED: "python-path-constant-unresolved",
     UNREADABLE_MOUNT: "python-mount-unreadable",

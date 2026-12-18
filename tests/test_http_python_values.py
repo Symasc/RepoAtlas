@@ -924,7 +924,7 @@ def test_the_reader_executes_and_imports_nothing() -> None:
 
 
 def test_the_parser_version_is_39() -> None:
-    assert PythonParser.version == f"39+{interpreter_tag()}"
+    assert PythonParser.version == f"40+{interpreter_tag()}"
 
 
 # -- the global pass --------------------------------------------------------------------------
