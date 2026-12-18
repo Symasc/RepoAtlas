@@ -17,7 +17,9 @@ import pytest
 from repoatlas.graph.linker import ReferenceLinker, plan_repository_http
 from repoatlas.graph.py_routes import (
     CONSTANT_UNRESOLVED,
+    NOT_DECLARED,
     NOT_MOUNTED,
+    PLACEHOLDER,
     PROMOTED,
     UNREADABLE_MOUNT,
 )
@@ -521,6 +523,65 @@ def test_a_router_nested_deeper_than_the_bound_is_not_served(
         "GET /d1/d2/d3/leaf",
         "GET /d1/d2/d3/d4/leaf",
     }
+
+
+_DOCKERFILE = d("""
+    FROM python:3.11
+    ADD clock/requirements.txt /opt/.
+    ADD clock /opt/clock
+    ADD lib /opt/lib
+    CMD ["python3", "-u", "/opt/clock/src/main.py"]
+""")
+
+
+@pytest.mark.parametrize("dockerfile", [True, False], ids=["stated", "unstated"])
+def test_a_dockerfile_python_command_makes_its_package_directory_a_script_root(
+    dockerfile: bool, workspace: Workspace, tmp_path: Path
+) -> None:
+    """``python /opt/clock/src/main.py`` puts ``src`` first on the import path, though it is a
+    package: the build context is the one ancestor under which every copied source exists."""
+    files = {
+        "__init__.py": "",
+        "lib/__init__.py": "",
+        "clock/requirements.txt": "fastapi\n",
+        "clock/src/__init__.py": "",
+        "clock/src/routes.py": d("""
+            from fastapi import APIRouter
+            r = APIRouter(prefix="/time")
+            @r.get("/now")
+            def now(): ...
+        """),
+        "clock/src/main.py": d("""
+            from fastapi import FastAPI
+            from routes import r
+            app = FastAPI()
+            app.include_router(r)
+            if __name__ == "__main__":
+                pass
+        """),
+    }
+    if dockerfile:
+        files["clock/Dockerfile"] = _DOCKERFILE
+    indexed = build(workspace, tmp_path, {"svc": files})
+    expected = {("svc", "clock/src/routes.py", "now", "GET /time/now", None)}
+    assert served(indexed) == (expected if dockerfile else set())
+
+
+@pytest.mark.parametrize(("binding", "outcome"), [("None", PLACEHOLDER), ("make()", NOT_DECLARED)])
+def test_a_route_on_an_imported_placeholder_says_so(
+    binding: str, outcome: str, workspace: Workspace, tmp_path: Path
+) -> None:
+    files = {
+        "src/state.py": f"router = {binding}\n",
+        "src/routes.py": d("""
+            from state import router
+            @router.get("/x")
+            def x(): ...
+        """),
+        "src/main.py": 'if __name__ == "__main__":\n    pass\n',
+    }
+    indexed = build(workspace, tmp_path, {"svc": files})
+    assert outcomes(indexed)[("src/routes.py", "x", "GET /x")] == outcome
 
 
 # -- incremental equals fresh --------------------------------------------------------------

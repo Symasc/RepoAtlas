@@ -3097,6 +3097,19 @@ Python parser version 31 reads four more shapes. Each is a claim only the global
 - **Helper loops.** A helper's top-level `for child in CHILDREN: p.include_router(child)` over a literal list (a
   display, or a name bound once to one that nothing reads but loops) is read as one registration per element, as a
   factory's loop already is.
+- **Router lists across modules (parser version 40).** A literal list may also be `+` of displays, earlier lists and
+  imported names (`routers = [service_router] + v1_routers`); a bare alias (`alias = routers`) shares the list and
+  is never read. A loop or comprehension over an imported list states a `python-mount` with `each`; the list's module
+  offers its router lists (`python-router-lists`: each element its own router or an imported name, the list read by
+  nothing but loops), and the global pass mounts every element. One hop: a list built from another imported list is
+  not offered. An imported list the importer reads other than as a loop or `+` operand stays `collection-imported`.
+  A comprehension's loop variable is its own (Python 3), so a binding of the same name elsewhere no longer refuses it.
+- **Scripts a Dockerfile runs.** A directory holding `__init__.py` is no script root, except where a Dockerfile's own
+  command runs `python <file>.py` there: the file is mapped back through the final stage's copies, under every
+  ancestor of the Dockerfile's directory beneath which each copied source exists, and all of them must agree.
+- **Placeholders.** A route on an imported name its module binds once to `None` (`router = None`, assigned at run time
+  by other code) is `python-receiver-placeholder`, not `python-receiver-not-declared`: which router it is depends on
+  import order, which is not read.
 
 ### Refused HTTP requests: listed where the walk went, never followed
 

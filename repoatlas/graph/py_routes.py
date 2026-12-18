@@ -87,12 +87,14 @@ from collections import defaultdict, deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
+from repoatlas.graph.deploy_identity import dockerfile_script
 from repoatlas.graph.keys import global_key
 from repoatlas.graph.py_modules import PythonModules
 from repoatlas.graph.resolution import ResolutionIndex
 from repoatlas.models import http
 from repoatlas.models.parsing import EntityType
 from repoatlas.parsers.http_facts import (
+    DOCKERFILE_COMMAND,
     EXACT,
     HELPER_CALL_ROLE,
     HELPER_ROLE,
@@ -100,8 +102,10 @@ from repoatlas.parsers.http_facts import (
     PYTHON_CLASS_ROUTE,
     PYTHON_CONSTANTS,
     PYTHON_MOUNT,
+    PYTHON_PLACEHOLDERS,
     PYTHON_RECEIVER,
     PYTHON_ROUTE,
+    PYTHON_ROUTER_LISTS,
     PYTHON_SCRIPT,
 )
 from repoatlas.parsers.http_python import (
@@ -132,6 +136,9 @@ MAX_HELPER_VISITS = 1024
 PROMOTED = "promoted"
 MODULE_UNRESOLVED = "the module it names does not resolve"
 NOT_DECLARED = "no application, router or blueprint of that name is declared there"
+#: The name is a placeholder its module binds to ``None``: other code assigns the router at run
+#: time, and which one depends on import order, which is not read.
+PLACEHOLDER = "a placeholder its module binds to None; the router is assigned at run time"
 WRONG_KIND = "the decorator does not apply to that kind of receiver"
 CONSTANT_UNRESOLVED = "a name in the path is no string constant of the module it names"
 UNREADABLE_MOUNT = "a mount of its router cannot be read"
@@ -304,7 +311,8 @@ def _join(directory: str, name: str) -> str:
 @dataclass(frozen=True, slots=True)
 class _Layout:
     directories: frozenset[str]
-    #: Directories a script runs from, none of them a package.
+    #: Directories a script runs from: none of them a package, unless a Dockerfile's own
+    #: command runs a script there.
     scripts: frozenset[str]
 
 
@@ -317,6 +325,7 @@ class _Imports:
         index: ResolutionIndex,
         scripts: Sequence[UnresolvedRefRecord],
         by_id: Mapping[int, FileRow],
+        commands: Sequence[UnresolvedRefRecord] = (),
     ) -> None:
         self._modules = modules
         self._index = index
@@ -325,6 +334,11 @@ class _Imports:
             row = by_id.get(claim.file_id)
             if row is not None:
                 self._claimed[row.repo_id].add(_parent(row.rel_path))
+        self._commands: dict[int, list[tuple[UnresolvedRefRecord, str]]] = defaultdict(list)
+        for claim in commands:
+            row = by_id.get(claim.file_id)
+            if row is not None:
+                self._commands[row.repo_id].append((claim, row.rel_path))
         #: Read on first use: only repositories a claim resolves in pay for a layout.
         self._layouts: dict[int, _Layout] = {}
 
@@ -341,13 +355,19 @@ class _Imports:
                 while parent and parent not in directories:
                     directories.add(parent)
                     parent = _parent(parent)
+            stated = set()
+            for claim, dockerfile in self._commands.get(repo_id, ()):
+                script = dockerfile_script(claim, dockerfile, set(files), directories)
+                if script is not None and script.endswith(".py"):
+                    stated.add(_parent(script))
             layout = _Layout(
                 frozenset(directories),
                 frozenset(
                     directory
                     for directory in roots
                     if not any(_join(directory, name) in files for name in _PACKAGE_FILES)
-                ),
+                )
+                | stated,
             )
             self._layouts[repo_id] = layout
         return layout
@@ -431,7 +451,13 @@ def plan_python_routes(
     class_claims = grouped.get(PYTHON_CLASS_ROUTE, ())
     if not claims and not class_claims:
         return plan
-    imports = _Imports(modules(), index, grouped.get(PYTHON_SCRIPT, ()), by_id)
+    imports = _Imports(
+        modules(),
+        index,
+        grouped.get(PYTHON_SCRIPT, ()),
+        by_id,
+        grouped.get(DOCKERFILE_COMMAND, ()),
+    )
 
     receivers: dict[Key, _Receiver] = {}
     for claim in grouped.get(PYTHON_RECEIVER, ()):
@@ -484,16 +510,38 @@ def plan_python_routes(
     blocked_at: dict[Key, list[Place]] = defaultdict(list)
     readable: list[tuple[Key, _Mount, Place]] = []
 
+    router_lists: dict[int, dict[str, list[list[str | None]]]] = {}
+    for claim in grouped.get(PYTHON_ROUTER_LISTS, ()):
+        router_lists[claim.file_id] = json.loads(_meta(claim).get("lists", "{}"))
+
     def add_mount(meta: Mapping[str, str], file_id: int, name: str, where: Place) -> None:
         """One mount of ``name`` (a child of the module the mount stands in), as a mount claim
-        states it -- or a helper's registration, expanded for a call (R2c-1)."""
+        states it -- or a helper's registration, expanded for a call (R2c-1). A mount of each
+        element of an imported list (``each``) is one mount per element the list's module
+        offers; none when it offers no such list."""
         origin = by_id.get(file_id)
         if origin is None:
             return
         raw = meta.get("owner_classes")
         if raw is not None and classes.owner_kind(origin, raw) != meta.get("owner_kind"):
             return  # an owner no class proves the application it is said to be
-        child = _child_key(imports, tables, origin, meta, name)
+        if meta.get("each") == "true":
+            if meta.get("call") == "mount":
+                return
+            listed = imports.resolve(origin, meta.get("module", ""))
+            elements = router_lists.get(listed.file_id, {}).get(name) if listed else None
+            for module, element in elements or ():
+                if listed is not None and isinstance(element, str):
+                    found = _key(imports, listed, module, element)
+                    if found is not None:
+                        add_child(meta, origin, found, element, where)
+            return
+        add_child(meta, origin, _child_key(imports, tables, origin, meta, name), name, where)
+
+    def add_child(
+        meta: Mapping[str, str], origin: FileRow, child: Key | None, name: str, where: Place
+    ) -> None:
+        file_id = origin.file_id
         if meta.get("call") == "mount" and (child is None or child not in receivers):
             # Identity not proven: any application of that name in this repository may be it.
             blocked.update(applications.get((origin.repo_id, name), ()))
@@ -589,11 +637,18 @@ def plan_python_routes(
         if claim.id is not None and relative is not None:
             plan.declared[claim.id] = relative
 
+    placeholders = {
+        (claim.file_id, name)
+        for claim in grouped.get(PYTHON_PLACEHOLDERS, ())
+        for name in json.loads(_meta(claim).get("names", "[]"))
+    }
     for claim in claims:
         trace = _Trace()
         outcome, bodies, exact = _route(
             claim, imports, receivers, constants, composed, chains, by_id, trace
         )
+        if outcome == NOT_DECLARED and trace.key in placeholders:
+            outcome = PLACEHOLDER
         settle(claim, outcome, bodies, exact, trace)
 
     for claim in class_claims:

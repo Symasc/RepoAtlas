@@ -645,7 +645,10 @@ class PythonParser:
     #    (a function or own-class method forwarding its URL parameter) is the request it makes.
     # 39: a client an undecorated ``__init__`` binds on the instance is read in its class's methods
     #    through ``self``; ``urljoin(base, "/rooted")`` is read as the URL it builds.
-    version = f"39+{interpreter_tag()}"
+    # 40: a comprehension's loop variable is its own, whatever else binds the name; a router list
+    #    may be ``+`` of displays, earlier lists and imported lists, and a loop over an imported
+    #    list mounts each router the list's module offers; module placeholders (``x = None``).
+    version = f"40+{interpreter_tag()}"
     language = "Python"
 
     def supports(self, path: Path) -> bool:
