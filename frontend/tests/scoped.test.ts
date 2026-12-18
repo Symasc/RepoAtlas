@@ -242,7 +242,8 @@ describe("what is displayed of a base", () => {
   it("is the masked base: a plain name in braces, or {…}, never source text", () => {
     expect(maskedBase("{baseUrl}")).toBe("{baseUrl}");
     expect(maskedBase("{…}")).toBe("{…}");
-    for (const raw of ['{os.environ["API_URL"]}', "{this.baseUrl}", "https://api.example.test", "baseUrl", "", null, undefined]) {
+    expect(maskedBase("http://{site_ip}:8080")).toBe("http://{site_ip}:8080");
+    for (const raw of ['{os.environ["API_URL"]}', "{this.baseUrl}", "https://api.example.test", "http://{…}.example.test", "baseUrl", "", null, undefined]) {
       expect(maskedBase(raw), String(raw)).toBe("{…}");
     }
   });

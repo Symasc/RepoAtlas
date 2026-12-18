@@ -440,10 +440,11 @@ export function canDeclareScoped(
   return wouldLinkCount(preview) > 0;
 }
 
-const SHOWN_BASE = /^\{(?:[A-Za-z_$][\w$]*|…)\}$/;
+const SHOWN_BASE = /^(?:https?:\/\/)?\{(?:[A-Za-z_$][\w$]*|…)\}(?::\d{1,5})?$/;
 
-/** A base as the interface shows it: a plain name in braces, or `{…}`. Anything else the server might
- *  send is masked again here, so source text of a base expression is never displayed. */
+/** A base as the interface shows it: a plain name in braces, or `{…}`, alone or as the whole host of
+ *  `http://{site_ip}`. Anything else the server might send is masked again here, so source text of a
+ *  base expression is never displayed. */
 export function maskedBase(value: string | null | undefined): string {
   return value && SHOWN_BASE.test(value) ? value : "{…}";
 }

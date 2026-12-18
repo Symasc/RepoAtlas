@@ -2646,6 +2646,11 @@ each with that prefix removed, so the request written `{url_prefix}/v4/commandsp
 differ in either prefix are different services over one scope. An empty `served_under` is not written to the store
 or an export, so a declaration made before it existed reads and writes as it did.
 
+The base is either a leading `{expression}` or a whole host that is one value: `http://{site_ip}/scheduler/v4/...`
+(a port may follow the hole) has the base text `http://{site_ip}`, so it is never the same base as `{site_ip}`, and its
+path is the request's as written. The hole's expression decides the base's kind, as a leading one does. A host only
+partly unstated (`https://api.{env}.example.test`) stays `host-expression` and cannot be scoped.
+
 A declaration takes effect at the next sync, never on demand. Its state is derived from the last global pass, not
 stored: `pending` (stated after that pass), `applied` (a request is joined through it), `ineffective` (considered,
 joined nothing, with the join's reason) or `invalidated` (the service is no longer indexed or serves no route, or
