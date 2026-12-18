@@ -2635,6 +2635,17 @@ is excluded by its callers; the server refuses a mapping from a worklist group w
 Overlapping declarations of one base for different repositories are refused, and an identical declaration returns the
 existing one.
 
+A **scoped declaration** names a base the source does not state, by the hash of its text, in one file (and symbol) of
+its one caller, and the repository that serves it. Two optional prefixes, both the service's and neither ever added
+to or removed from a request, say how that service's routes sit under the base: `base_path` is a prefix the service
+mounts its routes under (the base plus `/v1` serves `/v1/items`), and `served_under` is a prefix of the service's own
+routes the base already stands for. A base built as an origin and a proxy prefix (`get_url("scheduler")` returning
+`http://proxy/scheduler`) is the second: with `served_under` `/scheduler`, only routes under `/scheduler` are offered,
+each with that prefix removed, so the request written `{url_prefix}/v4/commandspace` meets the route served as
+`/scheduler/v4/commandspace`. Whole segments only; a route not under the prefix is not offered. Declarations that
+differ in either prefix are different services over one scope. An empty `served_under` is not written to the store
+or an export, so a declaration made before it existed reads and writes as it did.
+
 A declaration takes effect at the next sync, never on demand. Its state is derived from the last global pass, not
 stored: `pending` (stated after that pass), `applied` (a request is joined through it), `ineffective` (considered,
 joined nothing, with the join's reason) or `invalidated` (the service is no longer indexed or serves no route, or

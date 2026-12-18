@@ -813,6 +813,7 @@ export interface DeclarationScope {
   base_path?: string;
   base_shown: string;
   path: string;
+  served_under?: string | null;
   symbol?: string | null;
 }
 /**
@@ -1952,6 +1953,7 @@ export interface PreviewScope {
   base_shown?: string | null;
   caller: string;
   path: string;
+  served_under?: string;
   symbol?: string | null;
 }
 /**

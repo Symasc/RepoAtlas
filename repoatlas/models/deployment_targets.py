@@ -204,6 +204,10 @@ class DeclarationScope(BaseModel):
     base_shown: str = Field(max_length=MAX_LINK_TEXT)
     #: A literal path prefix after the base, like a preview's ``base_path``.
     base_path: str = Field(default="", max_length=MAX_LINK_TEXT)
+    #: A prefix of the service's own routes the base already stands for (a base built as an
+    #: origin and a proxy prefix): only routes under it are exposed, with it removed. Like
+    #: ``base_path``, it is the service's; the request is never changed.
+    served_under: str | None = Field(default=None, max_length=MAX_LINK_TEXT)
 
     @field_validator("path")
     @classmethod
@@ -226,9 +230,11 @@ class DeclarationScope(BaseModel):
             raise ValueError("a shown base is `{name}` for a plain name, or `{…}`")
         return value
 
-    @field_validator("base_path")
+    @field_validator("base_path", "served_under")
     @classmethod
-    def _base_path(cls, value: str) -> str:
+    def _base_path(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
         # Kept in step with HttpConnectionPreviewRequest._base_path, which this module cannot
         # import (that module imports this one).
         if value and (
@@ -238,6 +244,16 @@ class DeclarationScope(BaseModel):
         ):
             raise ValueError("a base path is empty or starts with `/`, with no query or holes")
         return value.rstrip("/")
+
+    @field_validator("served_under")
+    @classmethod
+    def _served_under(cls, value: str | None) -> str | None:
+        return value or None
+
+    def stored(self) -> dict[str, Any]:
+        """The scope as the store and an export write it: without ``served_under`` when there is
+        none, so a scope from before the field existed is written exactly as it was."""
+        return self.model_dump(exclude={"served_under"} if self.served_under is None else None)
 
 
 class DeploymentLinkFields(BaseModel):

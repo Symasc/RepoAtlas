@@ -292,11 +292,20 @@ export interface ScopeForm {
   choice: string;
   repository: string;
   basePath: string;
+  /** A prefix of the service's own routes the base already stands for (an origin plus a proxy prefix). */
+  servedUnder: string;
   environment: string;
   note: string;
 }
 
-export const EMPTY_SCOPE: ScopeForm = { choice: "", repository: "", basePath: "", environment: "", note: "" };
+export const EMPTY_SCOPE: ScopeForm = {
+  choice: "",
+  repository: "",
+  basePath: "",
+  servedUnder: "",
+  environment: "",
+  note: "",
+};
 
 /** A choice's identity inside the picker: its caller, file and symbol. */
 export function scopeKey(choice: ScopeChoice): string {
@@ -356,6 +365,8 @@ export function scopeProblems(choice: ScopeChoice | null, base: ScopeBase | null
   if (!form.repository) problems.push("Choose the service.");
   const path = basePathProblem(form.basePath);
   if (path) problems.push(path);
+  const under = basePathProblem(form.servedUnder);
+  if (under) problems.push(under.replace("A base path", "A prefix the base stands for"));
   return problems;
 }
 
@@ -367,7 +378,8 @@ export function scopedPreviewRequest(
   base: ScopeBase | null,
   form: ScopeForm,
 ): HttpConnectionPreviewRequest | null {
-  if (!choice || !base || "problem" in base || !form.repository || basePathProblem(form.basePath)) return null;
+  if (!choice || !base || "problem" in base || !form.repository) return null;
+  if (basePathProblem(form.basePath) || basePathProblem(form.servedUnder)) return null;
   return {
     context: { scope: "global" },
     group: group.key,
@@ -379,6 +391,7 @@ export function scopedPreviewRequest(
       symbol: choice.symbol ?? null,
       base_key: base.key,
       base_path: form.basePath,
+      ...(form.servedUnder ? { served_under: form.servedUnder } : {}),
     },
   };
 }
@@ -443,7 +456,8 @@ export function scopeButtonLabel(group: ConnectionGroup): string {
 
 /** A scope in one line: the masked base and its route prefix, in the file (and symbol) it is written in. */
 export function scopeLine(scope: DeclarationScope): string {
-  return `${maskedBase(scope.base_shown)}${scope.base_path ?? ""} in ${scope.path}${scope.symbol ? `#${scope.symbol}` : ""}`;
+  const under = scope.served_under ? ` (serving ${scope.served_under}/…)` : "";
+  return `${maskedBase(scope.base_shown)}${scope.base_path ?? ""}${under} in ${scope.path}${scope.symbol ? `#${scope.symbol}` : ""}`;
 }
 
 /** A scope as separate statements, for a declaration's own listing. */
@@ -453,6 +467,7 @@ export function scopeSummary(scope: DeclarationScope): string[] {
     scope.symbol ? `symbol ${scope.symbol}` : "whole file",
     `base ${maskedBase(scope.base_shown)}`,
     scope.base_path ? `base path ${scope.base_path}` : "no base path",
+    ...(scope.served_under ? [`serves its routes under ${scope.served_under}`] : []),
   ];
 }
 

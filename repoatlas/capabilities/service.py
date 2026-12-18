@@ -1687,6 +1687,7 @@ class CapabilityService:
                         base_key=scope.base_key,
                         base_shown=scope.base_shown,
                         base_path=scope.base_path,
+                        served_under=scope.served_under or "",
                     ),
                 ),
             )

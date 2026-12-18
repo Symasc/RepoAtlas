@@ -151,6 +151,18 @@ describe("a scope choice", () => {
     expect(scopedPreviewRequest(GROUP, FILE, { key: BASE_KEY }, { ...form, basePath: "" })?.scope?.symbol).toBeNull();
   });
 
+  it("sends the prefix the base stands for only when one is given, and refuses one the server would", () => {
+    const form = { ...EMPTY_SCOPE, choice: scopeKey(SYMBOL), repository: "users-api", servedUnder: "/scheduler" };
+    expect(scopedPreviewRequest(GROUP, SYMBOL, { key: BASE_KEY }, form)?.scope?.served_under).toBe("/scheduler");
+    expect(scopedPreviewRequest(GROUP, SYMBOL, { key: BASE_KEY }, { ...form, servedUnder: "" })?.scope).not.toHaveProperty(
+      "served_under",
+    );
+    expect(scopedPreviewRequest(GROUP, SYMBOL, { key: BASE_KEY }, { ...form, servedUnder: "scheduler" })).toBeNull();
+    expect(scopeProblems(SYMBOL, { key: BASE_KEY }, { ...form, servedUnder: "scheduler" })).toContain(
+      "A prefix the base stands for starts with “/”.",
+    );
+  });
+
   it("stores the declaration the preview described: the caller, its scope, no URL, the worklist group", () => {
     const form = { ...EMPTY_SCOPE, repository: "users-api", environment: "dev", note: " why " };
     const created = scopedCreateRequest(GROUP, SYMBOL, form, PREVIEW);
