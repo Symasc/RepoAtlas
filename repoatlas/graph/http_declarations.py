@@ -95,6 +95,10 @@ def parse_target(url: str) -> Target:
     if held is not None:
         # A bare base reads no path (``()``); ``{base}/`` asks for the root, as the parsers do.
         return Target(None, held.group(1), _segments(held.group(2)) if held.group(2) else ())
+    host = http_scopes.host_base(url)
+    if host is not None:
+        path = http_scopes.path_after_base(url)
+        return Target(None, host, _segments(path) if path else ())
     return Target(None, None, _segments(url) if url.startswith("/") else ())
 
 
@@ -127,16 +131,28 @@ def _raw_segments(url: str) -> list[str]:
     stated = _ABSOLUTE.match(url)
     if stated is not None:
         path = stated.group(3) or "/"
+    elif _BASE_EXPRESSION.match(url) or http_scopes.host_base(url):
+        path = http_scopes.path_after_base(url) or "/"
     else:
-        held = _BASE_EXPRESSION.match(url)
-        path = (held.group(2) or "/") if held is not None else url
+        path = url
     parts = path.split("/")[1:]
     return [] if parts == [""] else parts
 
 
 def display_base(expression: str | None) -> str | None:
-    """A base expression for display: its name when plain, otherwise only that it is a value."""
-    return None if expression is None else _hole(expression)
+    """A base expression for display: its name when plain, otherwise only that it is a value.
+    A base whose host is one value keeps its scheme and port: ``http://{site_ip}``."""
+    if expression is None:
+        return None
+    hole = scope_hole(expression)
+    return expression.replace(hole, _hole(hole)) if hole != expression else _hole(expression)
+
+
+def scope_hole(expression: str) -> str:
+    """The ``{...}`` a base expression leaves unstated: itself, or the host of ``http://{x}``."""
+    if http_scopes.host_base(expression) == expression:
+        return "{" + http_scopes.expression_of(expression) + "}"
+    return expression
 
 
 def group_key(target: Target) -> str:
@@ -348,5 +364,6 @@ __all__ = [
     "refusal_reason",
     "safe_route",
     "scope_found",
+    "scope_hole",
     "scoped_declaration_state",
 ]

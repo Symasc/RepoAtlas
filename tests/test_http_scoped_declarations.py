@@ -672,9 +672,10 @@ def test_a_scoped_declaration_never_joins_another_repositorys_request(
 def test_a_scoped_declaration_never_touches_a_request_whose_origin_is_stated_or_unread(
     scoped_built: Workspace, tmp_path: Path
 ) -> None:
-    """A request that states its origin, one the join does not read, and requests whose base text
-    cannot be compared (cut at 60 characters, or a host written ``http://{host}``) are left as they
-    are: the first two are not looked at, and the last two are named ``scope-unidentified``."""
+    """A request that states its origin, one the join does not read, and a request whose base text
+    cannot be compared (cut at 60 characters) are left as they are: the first two are not looked
+    at, and the last is named ``scope-unidentified``. A declaration of ``{host}`` is another base
+    than ``http://{host}``: it does not concern that request at all."""
     ws = scoped_built
     before = decided(ws)
     stated = ("caller", "odd.py", "stated_read")
@@ -689,8 +690,10 @@ def test_a_scoped_declaration_never_touches_a_request_whose_origin_is_stated_or_
         key = ("caller", "odd.py", name)
         assert before[key].decision == UNKNOWN_BASE
         assert after[key].decision == UNKNOWN_BASE and after[key].chain == before[key].chain
-        assert after[key].evidence["declaration_outcome"] == "scope-unidentified"
-        assert after[key].evidence["declaration_ids"] == f"{first},{second}"
+    long_read = after[("caller", "odd.py", "long_read")].evidence
+    assert long_read["declaration_outcome"] == "scope-unidentified"
+    assert long_read["declaration_ids"] == f"{first},{second}"
+    assert "declaration_ids" not in after[("caller", "odd.py", "host_read")].evidence
     assert crossings(ws) == []
 
     # The same through the join itself: a stated origin and an unread claim are not looked at,
@@ -1523,13 +1526,29 @@ def test_a_truncated_base_expression_is_not_scopable(scoped_built: Workspace) ->
         pytest.fail("the request is in no group")
 
 
-def test_a_scheme_with_an_unread_host_is_not_scopable(scoped_built: Workspace) -> None:
-    """``http://{host}/x`` states a scheme and leaves the host unread: it is not a base text, so no
-    scope can name it."""
+def test_a_host_that_is_one_value_is_scoped_and_joins_the_path_it_writes(
+    scoped_built: Workspace, tmp_path: Path
+) -> None:
+    """``http://{host}/v1/items/{item_id}`` leaves only its host unread: the worklist shows its
+    path and groups it by ``http://{host}``, and a scope on that base joins the route the request
+    writes, as written. A scope on ``{host}`` alone is another base and joins nothing."""
     ws = scoped_built
     host = request_in(ws, all_requests(ws), "caller", "odd.py", "host_read")
-    assert host.scope_refusal == "host-expression" and host.scopable is False
-    assert host.base_key is None
+    assert (host.scopable, host.base_key) == (True, base_key("http://{host}"))
+    assert host.route == "/v1/items/{item_id}"
+    assert group_with(ws, "http://{host}").requests == 1
+
+    declare(ws, "alpha", "caller", "odd.py", "host", symbol="host_read")
+    resync(ws, tmp_path)
+    assert decided(ws)[("caller", "odd.py", "host_read")].decision == UNKNOWN_BASE
+
+    link = declare(ws, "alpha", "caller", "odd.py", "http://{host}", symbol="host_read")
+    resync(ws, tmp_path)
+    after = decided(ws)[("caller", "odd.py", "host_read")]
+    assert after.decision == LINKED and after.evidence["link_id"] == str(link)
+    records = {c: (h, r) for c, h, _, r in crossings(ws)}
+    assert records["host_read"][0] == "get_item"
+    assert records["host_read"][1]["endpoint"] == "GET {…}/v1/items/{item_id}"
 
 
 def test_scope_choices_are_the_file_and_each_enclosing_symbol_with_their_counts(

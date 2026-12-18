@@ -69,8 +69,8 @@ from repoatlas.graph.http_scopes import (
     FileScope,
     ScopeDeclaration,
     ScopeRequest,
-    base_text,
     covers,
+    path_after_base,
 )
 from repoatlas.graph.link_exposures import LINK_SOURCE
 from repoatlas.models import http
@@ -791,7 +791,7 @@ def _scoped_outcome(
     exposure = candidates[0]
     # The URL as the edge shows it: the declaration's shown base and the path as written, never
     # the base expression itself.
-    path = url[len(base_text(url) or "") + 2 :]
+    path = path_after_base(url)
     shown = _Request(claim, method, exposure.origin, segments, f"{exposure.origin}{path}", meta)
     edge = _edge(shown, exposure, by_file, producer, ref)
     where = by.words.path + (f"#{by.symbol}" if by.symbol else "")

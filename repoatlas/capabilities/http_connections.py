@@ -45,6 +45,7 @@ from repoatlas.graph.http_declarations import (
     origin_of_link,
     safe_route,
     scope_found,
+    scope_hole,
     scoped_declaration_state,
 )
 from repoatlas.graph.http_scopes import (
@@ -57,7 +58,9 @@ from repoatlas.graph.http_scopes import (
     ScopeSymbol,
     base_key,
     base_kind,
+    base_text,
     covers,
+    expression_of,
     level_allowed,
     symbols_overlap,
 )
@@ -751,7 +754,7 @@ def _masked(expression: str | None) -> str:
     that it is a value (``{…}``). A dotted name (``self.base_url``) is masked too: a scope never
     shows an expression (``DeclarationScope`` refuses one). ``display_base`` is the A1 display and
     is not changed."""
-    shown = display_base(expression)
+    shown = display_base(scope_hole(expression)) if expression is not None else None
     return "{…}" if shown is None or "." in shown else shown
 
 
@@ -1095,7 +1098,7 @@ def _preview_scoped(
             f"the scope cannot be identified: no request of {asked.caller} in {place} leaves "
             f"the base {shown} unstated"
         )
-    if not level_allowed(base_kind(expression[1:-1]), scope.symbol):
+    if not level_allowed(base_kind(expression_of(base_text(expression) or "")), scope.symbol):
         requirements.append(
             "a receiver-rooted base (`self.`, `cls.`, `this.`) names no single binding in a "
             "whole file: scope it to a symbol"
@@ -1172,7 +1175,7 @@ def _preview_scoped(
         )
     # The group is the base's, so the words must name it: the scope is read from the group, never
     # from what the request says about it.
-    if asked.base_key != base_key(expression[1:-1]):
+    if asked.base_key != base_key(base_text(expression) or ""):
         requirements.append("the base key does not name the base expression of this group")
     if asked.base_shown is not None and asked.base_shown != shown:
         requirements.append(f"the base of this group is shown as {shown}")

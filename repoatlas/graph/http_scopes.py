@@ -39,21 +39,50 @@ INJECTED_ROOT_UNSELECTED = "injected-root-unselected"
 # Kept in step with http_declarations._BASE_EXPRESSION; not imported, to stay a leaf.
 _BASE_EXPRESSION = re.compile(r"^(\{[^{}]*\})(/.*)?$")
 _HOST_EXPRESSION = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*://.*\{")
+#: A base whose whole host is one unstated value: ``http://{site_ip}`` or ``http://{host}:8080``,
+#: then the path as written. Its text is the scheme, the hole and the port, so it is never the
+#: same base as ``{site_ip}`` alone.
+_HOST_BASE = re.compile(r"^([A-Za-z][A-Za-z0-9+.-]*://\{([^{}/]*)\}(?::[0-9]{1,5})?)(/.*)?$")
 _RECEIVER = re.compile(r"^(?:self|cls|this)[.\[]")
 _IDENTIFIER = re.compile(r"[A-Za-z_$][\w$]*")
 _NOT_ENTITIES = frozenset({EntityType.FILE.value, EntityType.MODULE.value})
 
 
 def base_text(target_key: str) -> str | None:
-    """The text inside the leading ``{...}`` of a stored target, else ``None``."""
+    """The text of a stored target's unstated base, else ``None``: inside the leading ``{...}``,
+    or the scheme, host hole and port of a base whose whole host is one value
+    (``http://{site_ip}``). A base expression (``{x}``, ``http://{x}``) is its own target."""
     held = _BASE_EXPRESSION.match(target_key)
-    return held.group(1)[1:-1] if held is not None else None
+    if held is not None:
+        return held.group(1)[1:-1]
+    host = _HOST_BASE.match(target_key)
+    return host.group(1) if host is not None else None
+
+
+def host_base(target_key: str) -> str | None:
+    """``http://{x}`` (with its port) when the target's whole host is one value, else ``None``."""
+    host = _HOST_BASE.match(target_key)
+    return host.group(1) if host is not None else None
+
+
+def expression_of(text: str) -> str:
+    """The expression a base text reads: the host hole's of ``http://{x}``, else the text."""
+    host = _HOST_BASE.fullmatch(text)
+    return host.group(2) if host is not None else text
+
+
+def path_after_base(target_key: str) -> str:
+    """The path a target writes after its unstated base, ``""`` when none."""
+    held = _BASE_EXPRESSION.match(target_key) or _HOST_BASE.match(target_key)
+    if held is None:
+        return ""
+    return held.group(held.re.groups) or ""
 
 
 def scope_refusal(target_key: str, meta: Mapping[str, object]) -> str | None:
     """Why a request's base text cannot be compared, else ``None``."""
     text = base_text(target_key)
-    if text is not None and len(text) >= MAX_BASE_TEXT:
+    if text is not None and len(expression_of(text)) >= MAX_BASE_TEXT:
         return "base-text-truncated"
     if text is None:
         return "host-expression" if _HOST_EXPRESSION.match(target_key) else "base-text-unreadable"
@@ -177,6 +206,7 @@ def covers(declaration: ScopeDeclaration, request: ScopeRequest, scope: FileScop
             return OUT_OF_SCOPE
     if refusal == "injected-transport":
         return INJECTED_ROOT_UNSELECTED
+    text = expression_of(text)
     kind = base_kind(text)
     if not level_allowed(kind, symbol):
         return SCOPE_TOO_BROAD
