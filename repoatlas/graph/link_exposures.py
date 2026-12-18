@@ -117,6 +117,16 @@ def plan_link_exposures(
     return found
 
 
+def served_beneath(path: str, prefix: str | None) -> str | None:
+    """A served route's path as a base that already stands for ``prefix`` serves it: below the
+    prefix, ``/`` for the prefix itself, ``None`` for a route not under it. No prefix: as served."""
+    if not prefix:
+        return path
+    if path == prefix:
+        return "/"
+    return path[len(prefix) :] if path.startswith(prefix + "/") else None
+
+
 def plan_scoped_exposures(
     links: Iterable[DeploymentLink],
     routes_by_repo: Mapping[int, Sequence[ServedRoute]],
@@ -127,7 +137,9 @@ def plan_scoped_exposures(
     and the words of its scope: the file (``scope_path``) and symbol (``scope_symbol``), the hash
     of the base it serves (``scope_base_key``), how the base is shown (``base_shown``), the route
     prefix the service mounts its routes under (``base_path``) and the route as the code serves it
-    (``route``, without that prefix). The prefix is the service's, never the request's: the target
+    (``route``, without that prefix). A scope's ``served_under`` is a prefix of the service's own
+    routes its base already stands for: only routes under it are offered, with it removed
+    (:func:`served_beneath`). The prefix is the service's, never the request's: the target
     is the shown base, the prefix and the route, as ``deployment`` is the shown base and the
     prefix. The base is never a URL, and no claim holds the base text."""
     found: list[UnresolvedRefRecord] = []
@@ -145,6 +157,9 @@ def plan_scoped_exposures(
             method, _, path = route.body.partition(" ")
             line = route.line_start if route.line_start is not None else route.declared_at
             if line is None or http.canonical_route(route.body) is None:
+                continue
+            path = served_beneath(path, scope.served_under)
+            if path is None:
                 continue
             meta = {
                 PENDING_FACT: HTTP_SCOPED_EXPOSURE,
@@ -165,6 +180,7 @@ def plan_scoped_exposures(
                 "scope_base_key": scope.base_key,
                 "base_shown": scope.base_shown,
                 "base_path": scope.base_path,
+                **({"served_under": scope.served_under} if scope.served_under else {}),
             }
             found.append(
                 UnresolvedRefRecord(

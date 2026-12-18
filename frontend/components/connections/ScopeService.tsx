@@ -169,6 +169,12 @@ export function ScopeService({
           onChange={(event) => set("basePath", event.currentTarget.value)}
         />
         <TextInput
+          label="Routes under"
+          description="When the base already includes a prefix of the service's routes (e.g. a proxy's /scheduler), that prefix; empty if none"
+          value={form.servedUnder}
+          onChange={(event) => set("servedUnder", event.currentTarget.value)}
+        />
+        <TextInput
           label="Environment"
           placeholder="dev, staging, prod…"
           value={form.environment}

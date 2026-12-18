@@ -61,7 +61,11 @@ from repoatlas.graph.http_scopes import (
     level_allowed,
     symbols_overlap,
 )
-from repoatlas.graph.link_exposures import plan_link_exposures, plan_scoped_exposures
+from repoatlas.graph.link_exposures import (
+    plan_link_exposures,
+    plan_scoped_exposures,
+    served_beneath,
+)
 from repoatlas.graph.linker import (
     GLOBAL_PARSER,
     RepositoryHttp,
@@ -656,6 +660,12 @@ def _scoped_candidates(
     return tuple(found)
 
 
+def _service_of(repository: str, scope: DeclarationScope) -> tuple[str, str, str | None]:
+    """What makes two scoped declarations the same service: the repository, its base path and
+    the prefix of its routes the base stands for."""
+    return (repository, scope.base_path, scope.served_under)
+
+
 def _evaluate_scoped(
     workspace: Workspace,
     repository: Repository,
@@ -664,6 +674,7 @@ def _evaluate_scoped(
     *,
     known: list[ServedRoute] | None = None,
     tally: _Tally | None = None,
+    served_under: str = "",
 ) -> tuple[list[tuple[RequestFacts, str, str | None]], int]:
     """What a scoped declaration of ``repository`` under ``base_path`` would do to each scopable
     request, as :func:`_evaluate` does for a URL: the repository's routes as the global pass sees
@@ -698,7 +709,12 @@ def _evaluate_scoped(
             verification="unverified",
             callers=[caller],
             scope=DeclarationScope.model_construct(
-                path="", symbol=None, base_key="", base_shown=shown, base_path=base_path
+                path="",
+                symbol=None,
+                base_key="",
+                base_shown=shown,
+                base_path=base_path,
+                served_under=served_under,
             ),
             created_at=now,
             updated_at=now,
@@ -896,6 +912,7 @@ def _provider_diagnostics(
     requests: Sequence[tuple[RequestFacts, str, str | None]],
     served: int,
     base_path: str,
+    served_under: str = "",
 ) -> PreviewProviderDiagnostics:
     """What a preview with ``include_diagnostics`` adds (R1): hints, never edges or decisions.
 
@@ -942,8 +959,11 @@ def _provider_diagnostics(
         if segments[: len(base)] != base:
             continue
         for row in unserved:
-            if row.method != fact.row.method or not http.endpoint_matches(
-                segments[len(base) :], row.route
+            route = served_beneath(row.route, served_under)
+            if (
+                route is None
+                or row.method != fact.row.method
+                or not http.endpoint_matches(segments[len(base) :], route)
             ):
                 continue
             diagnostic = row.diagnostic
@@ -1028,6 +1048,7 @@ def _preview_scoped(
             base_key=asked.base_key,
             base_shown=shown,
             base_path=asked.base_path,
+            served_under=asked.served_under,
         )
     except ValidationError as exc:
         # The words are not a scope at all: nothing further can be asked of them.
@@ -1088,7 +1109,7 @@ def _preview_scoped(
         if link.scope is not None
         and link.callers == [asked.caller]
         and link.scope.path == scope.path
-        and (link.repository, link.scope.base_path) != (service.slug, scope.base_path)
+        and _service_of(link.repository, link.scope) != _service_of(service.slug, scope)
         and link.repository in indexed
         and served_by.get(link.repository)
     ]
@@ -1123,6 +1144,7 @@ def _preview_scoped(
         service,
         scope.base_path,
         covered,
+        served_under=scope.served_under or "",
         known=hinting.routes if hinting else None,
         tally=hinting.tally if hinting else None,
     )
@@ -1166,7 +1188,7 @@ def _preview_scoped(
         elif (
             (held.base_key, held.path) == (scope.base_key, scope.path)
             and symbols_overlap(held.symbol, scope.symbol)
-            and (link.repository, held.base_path) != (service.slug, scope.base_path)
+            and _service_of(link.repository, held) != _service_of(service.slug, scope)
             and conflicts_with is None
         ):
             conflicts_with = link.id
@@ -1203,6 +1225,7 @@ def _preview_scoped(
             [item for item in placed if item[0].row.decision_ref in reached],
             served,
             scope.base_path,
+            scope.served_under or "",
         )
         if hinting is not None
         else None

@@ -349,8 +349,11 @@ class PreviewScope(BaseModel):
     #: The route prefix the declared service mounts its routes under: never added to or removed
     #: from a request.
     base_path: str = Field(default="", max_length=MAX_LINK_TEXT)
+    #: A prefix of the service's own routes the base already stands for: only routes under it are
+    #: offered, with it removed (:attr:`DeclarationScope.served_under`).
+    served_under: str = Field(default="", max_length=MAX_LINK_TEXT)
 
-    @field_validator("base_path")
+    @field_validator("base_path", "served_under")
     @classmethod
     def _base_path(cls, value: str) -> str:
         return _route_prefix(value)

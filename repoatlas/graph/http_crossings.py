@@ -638,6 +638,8 @@ class _Declaration:
     service: str
     base_path: str
     exposures: tuple[_Exposure, ...]
+    #: The prefix of the service's routes the base stands for (a scope's ``served_under``).
+    served_under: str = ""
 
     @property
     def symbol(self) -> str | None:
@@ -707,7 +709,12 @@ def _declarations(
         words = ScopeDeclaration(str(callers[0]), path, key, meta.get("scope_symbol") or None)
         service = by_file[exposures[0].claim.file_id].repo_slug
         declaration = _Declaration(
-            link_id, words, service, meta.get("base_path", ""), tuple(exposures)
+            link_id,
+            words,
+            service,
+            meta.get("base_path", ""),
+            tuple(exposures),
+            meta.get("served_under", ""),
         )
         found[(words.caller, words.path)].append(declaration)
     return found
@@ -771,7 +778,7 @@ def _scoped_outcome(
                 return _Scoped(tuple(named), outcome)
         return None
     ids = tuple(sorted(item.link_id for item in covering))
-    if len({(item.service, item.base_path) for item in covering}) > 1:
+    if len({(item.service, item.base_path, item.served_under) for item in covering}) > 1:
         return _Scoped(ids, "ambiguous")
     by = min(
         covering, key=lambda item: (item.symbol is None, -len(item.symbol or ""), item.link_id)
@@ -1057,6 +1064,10 @@ def _edge(
     for key in ("injected_at", "base_in"):
         if key in request.meta:
             record[key] = request.meta[key]
+    # A scoped declaration's prefix of the service's routes its base stands for: the route the
+    # request reached is that prefix and the endpoint's path below the deployment.
+    if exposure.meta.get("served_under"):
+        record["served_under"] = exposure.meta["served_under"]
     # An identity a deployment declares, in its own file: where, and what binds it to code.
     for key in ("identity_in", "bound_in", "scheme_in", "backend_in"):
         if key in exposure.meta:

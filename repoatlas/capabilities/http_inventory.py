@@ -1202,6 +1202,10 @@ def _linked_route(row: HttpCallDecisionRow) -> str | None:
         if not (path == base or path.startswith(base + "/")):
             return None
         path = path[len(base) :] or "/"
+    # A scoped declaration's base already stood for this prefix of the service's routes.
+    under = str(evidence.get("served_under", "")).rstrip("/")
+    if under:
+        path = under if path == "/" else under + path
     return http.route_key(f"{method} {path}")
 
 

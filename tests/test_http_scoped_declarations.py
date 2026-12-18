@@ -75,6 +75,7 @@ from repoatlas.models.http_connections import (
     HttpDeclarationHistoryRequest,
     PreviewScope,
 )
+from repoatlas.models.http_inventory import HttpOperationsRequest, OperationRole, OperationStatus
 from repoatlas.models.parsing import EdgeType, EntityType
 from repoatlas.parsers.http_facts import HTTP_CLIENT_CALL, PENDING_FACT
 from repoatlas.services.sync_service import sync
@@ -174,7 +175,9 @@ def test_a_scoped_link_round_trips_through_the_store(built: Workspace) -> None:
     raw = built.database.execute(
         "SELECT scope_json FROM deployment_links WHERE id = ?", (link.id,)
     ).fetchone()[0]
-    assert raw == json.dumps(fields.scope.model_dump(), sort_keys=True)
+    assert raw == json.dumps(fields.scope.stored(), sort_keys=True)
+    # Without a prefix the stored words are the ones a store from before ``served_under`` wrote.
+    assert "served_under" not in json.loads(raw)
     assert store.get(link.id) is not None and store.get(link.id).scope == fields.scope  # type: ignore[union-attr]
     assert [item.scope for item in store.list(shop)] == [fields.scope]
     assert [item.scope for item in store.list_all()] == [fields.scope]
@@ -389,12 +392,23 @@ def scoped_built(workspace: Workspace, tmp_path: Path) -> Workspace:
     return build(workspace, tmp_path, scoped_repos())
 
 
-def words(path: str, text: str, symbol: str | None = None, base_path: str = "") -> DeclarationScope:
+def words(
+    path: str,
+    text: str,
+    symbol: str | None = None,
+    base_path: str = "",
+    served_under: str | None = None,
+) -> DeclarationScope:
     """The scope an operator states for the base ``text``: shown by name when that is a short plain
     name, else masked."""
     shown = f"{{{text}}}" if re.fullmatch(r"[A-Za-z_$][\w$]{0,39}", text) else "{…}"
     return DeclarationScope(
-        path=path, symbol=symbol, base_key=base_key(text), base_shown=shown, base_path=base_path
+        path=path,
+        symbol=symbol,
+        base_key=base_key(text),
+        base_shown=shown,
+        base_path=base_path,
+        served_under=served_under,
     )
 
 
@@ -407,10 +421,13 @@ def declare(
     *,
     symbol: str | None = None,
     base_path: str = "",
+    served_under: str | None = None,
     label: str = "scoped",
 ) -> int:
     fields = DeploymentLinkFields(
-        label=label, callers=[slug(workspace, caller)], scope=words(path, text, symbol, base_path)
+        label=label,
+        callers=[slug(workspace, caller)],
+        scope=words(path, text, symbol, base_path, served_under),
     )
     return workspace.deployment_links.create(slug(workspace, service), fields, via="import").id
 
@@ -976,6 +993,86 @@ def test_a_base_path_matches_whole_segments_and_is_never_added_to_the_request(
         assert after[key].evidence["declaration_outcome"] == "route-unmatched", name
         assert after[key].evidence["declaration_ids"] == str(link), name
     assert crossings(ws) == []
+
+
+def test_a_base_that_stands_for_a_prefix_of_the_service_s_routes_joins_beneath_it(
+    scoped_built: Workspace, tmp_path: Path
+) -> None:
+    """A base built as an origin and a proxy prefix (``get_url("svc")`` -> ``http://proxy/svc``)
+    already holds part of the path the service serves. ``alpha`` serves ``/v1/items/{item_id}`` and
+    ``/v1/items``; declared with ``served_under`` ``/v1``, it serves ``{root}/items/{item_id}`` and
+    ``{plain}/items`` beneath that base. The request is still matched exactly as written: one that
+    writes the prefix itself (``/v1/items/{item_id}``) is not beneath it, and a prefix that is not
+    whole segments (``/v``) serves nothing."""
+    ws = scoped_built
+    before = decided(ws)
+    read = declare(
+        ws, "alpha", "caller", "client.py", "root", symbol="prefixed_read", served_under="/v1"
+    )
+    write = declare(
+        ws, "alpha", "caller", "client.py", "plain", symbol="plain_write", served_under="/v1"
+    )
+    again = declare(
+        ws, "alpha", "caller", "client.py", "base", symbol="param_read", served_under="/v1"
+    )
+    partial = declare(
+        ws, "alpha", "caller", "client.py", "plain", symbol="plain_read", served_under="/v"
+    )
+    resync(ws, tmp_path)
+
+    after = decided(ws)
+    for name, link in (("prefixed_read", read), ("plain_write", write)):
+        assert before[(*CLIENT, name)].decision == UNKNOWN_BASE, name
+        assert after[(*CLIENT, name)].decision == LINKED, name
+        assert after[(*CLIENT, name)].evidence["link_id"] == str(link), name
+    for name in ("param_read", "plain_read"):
+        key = (*CLIENT, name)
+        assert after[key].decision == UNKNOWN_BASE and after[key].chain == before[key].chain, name
+    # Beneath ``/v1`` the service serves no ``/v1/...``: the request is refused by route.
+    assert after[(*CLIENT, "param_read")].evidence["declaration_outcome"] == "route-unmatched"
+    assert after[(*CLIENT, "param_read")].evidence["declaration_ids"] == str(again)
+    # No route is beneath ``/v``: the declaration offers nothing, so it decides nothing.
+    assert "declaration_ids" not in after[(*CLIENT, "plain_read")].evidence
+    assert partial
+    untouched(
+        before,
+        after,
+        *((*CLIENT, n) for n in ("prefixed_read", "plain_write", "param_read", "plain_read")),
+    )
+
+    records = {c: (h, p, r) for c, h, p, r in crossings(ws)}
+    assert set(records) == {"prefixed_read", "plain_write"}
+    handler, path, record = records["prefixed_read"]
+    assert (handler, path) == ("get_item", "alpha/main.py")
+    assert record["endpoint"] == "GET {root}/items/{item_id}"
+    assert record["served_under"] == "/v1"
+    # The endpoint the request reached lists it, at the route the service serves.
+    operations = CapabilityService(ws).http_operations(
+        HttpOperationsRequest(
+            context=CapabilityContext(
+                scope=CapabilityScope.REPOSITORY, repository=slug(ws, "alpha")
+            ),
+            role=OperationRole.PROVIDER,
+        )
+    )
+    [row] = [
+        o for o in operations.operations if (o.method, o.route) == ("GET", "/v1/items/{item_id}")
+    ]
+    assert row.status is OperationStatus.LINKED_CALLER
+    linked = after[(*CLIENT, "prefixed_read")].evidence["decision_ref"]
+    assert [c.decision_ref for c in row.crossings] == [linked]
+
+
+def test_an_empty_served_under_is_never_written() -> None:
+    """A scope stored or exported before ``served_under`` existed reads and writes as it did."""
+    plain = words("client.py", "base")
+    assert plain.served_under is None
+    assert "served_under" not in plain.stored()
+    assert "served_under" not in plain.model_dump(exclude_none=True)
+    assert DeclarationScope.model_validate(plain.stored()) == plain
+    beneath = words("client.py", "base", served_under="/v1/")
+    assert beneath.stored()["served_under"] == "/v1"
+    assert DeclarationScope.model_validate(beneath.stored()) == beneath
 
 
 def test_a_scoped_declaration_on_an_injected_transport_request_joins_nothing(
@@ -1941,6 +2038,32 @@ def test_a_scoped_preview_agrees_with_what_the_sync_then_decides(
             assert link in concerned, (name, row)
             reason = SYNC_NAME.get(row.outcome, row.outcome)
             assert evidence["declaration_outcome"] == reason, (name, row)
+
+
+def test_a_scoped_preview_reads_the_routes_beneath_what_the_base_stands_for(
+    scoped_built: Workspace,
+) -> None:
+    """The preview offers what the sync would: with ``served_under`` ``/v1``, ``alpha``'s
+    ``/v1/items/{item_id}`` is ``/items/{item_id}`` beneath the base, so ``prefixed_read`` would
+    link to it; without it, the request matches no route."""
+    beneath = preview_of(
+        scoped_built,
+        "{root}",
+        "alpha",
+        "caller",
+        "client.py",
+        "root",
+        symbol="prefixed_read",
+        served_under="/v1",
+    )
+    assert beneath.can_create, beneath.requirements
+    assert beneath.scope is not None and beneath.scope.served_under == "/v1"
+    [row] = [row for row in beneath.rows if row.outcome != "out-of-scope"]
+    assert (row.outcome, row.handler) == ("would-link", "alpha/main.py:6")
+    plain = preview_of(
+        scoped_built, "{root}", "alpha", "caller", "client.py", "root", symbol="prefixed_read"
+    )
+    blocked(plain, "nothing would be joined")
 
 
 def test_a_scoped_preview_refuses_a_base_path_that_is_not_a_prefix() -> None:

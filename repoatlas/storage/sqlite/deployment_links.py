@@ -317,7 +317,11 @@ class SqliteDeploymentLinkStore:
                 continue
             if not _symbols_overlap(held.symbol, scope.symbol):
                 continue
-            if (other.repository, held.base_path) == (repository, scope.base_path):
+            if (other.repository, held.base_path, held.served_under) == (
+                repository,
+                scope.base_path,
+                scope.served_under,
+            ):
                 continue
             raise ScopeConflictError(
                 f"link {other.id} already states that {other.repository}"
@@ -366,5 +370,5 @@ class SqliteDeploymentLinkStore:
             json.dumps([c.model_dump(exclude_none=True) for c in fields.conditions]),
             fields.verification,
             json.dumps(sorted(fields.callers)),
-            json.dumps(fields.scope.model_dump(), sort_keys=True) if fields.scope else None,
+            json.dumps(fields.scope.stored(), sort_keys=True) if fields.scope else None,
         )
