@@ -150,6 +150,8 @@ from repoatlas.parsers.http_facts import (
     K8S_CONFIGMAP,
     K8S_WORKLOAD,
     PENDING_FACT,
+    STAR_IMPORTS,
+    STAR_NAME,
 )
 from repoatlas.parsers.module_facts import MODULE_RESOLUTION
 from repoatlas.parsers.py_graphql import GRAPHQL_BINDABLE
@@ -1087,7 +1089,7 @@ class ReferenceLinker:
             # claims, both per file or derived from them, never this pass's previous output.
             crossings = plan_http_crossings(
                 [
-                    *pending,
+                    *_star_proven(pending, by_id, lazy_uses),
                     *decided.injected,
                     *decided.exposed,
                     *decided.identities,
@@ -2575,6 +2577,26 @@ def _model(entity_id: int, symbol: ParsedSymbol) -> Model:
         line_start=symbol.line_start,
         line_end=symbol.line_end,
     )
+
+
+def _star_proven(
+    claims: Sequence[UnresolvedRefRecord],
+    by_id: Mapping[int, FileRow],
+    uses: Callable[[], PythonUseResolver],
+) -> list[UnresolvedRefRecord]:
+    """The claims to join: each one made through a library name a star import could rebind
+    (``star_name``) only when every such star's module provably does not export it."""
+    kept: list[UnresolvedRefRecord] = []
+    for claim in claims:
+        meta = _claim_meta(claim.meta_json)
+        name = meta.get(STAR_NAME)
+        if name is not None:
+            origin = by_id.get(claim.file_id)
+            stars = json.loads(meta.get(STAR_IMPORTS) or "[]")
+            if origin is None or not stars or not uses().star_excludes(origin, name, stars):
+                continue
+        kept.append(claim)
+    return kept
 
 
 def _handler_keys(

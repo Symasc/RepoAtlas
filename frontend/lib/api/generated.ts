@@ -327,7 +327,7 @@ export type OperationRole = "caller" | "provider" | "both";
 /**
  * What one row is, in indexed static facts of one repository.
  *
- * The first five are callers, the last three providers. None of them is a
+ * The first five are callers, the last four providers. None of them is a
  * statement about the whole system: "no indexed handler" is absence in the
  * index, and so is "no indexed caller".
  *
@@ -341,6 +341,7 @@ export type OperationStatus =
   | "unresolved"
   | "join_only"
   | "called"
+  | "linked_caller"
   | "no_indexed_caller"
   | "declared"
   | "unpublished";

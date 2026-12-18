@@ -41,7 +41,7 @@ from __future__ import annotations
 
 import json
 from collections import Counter
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -300,6 +300,23 @@ class PythonUseResolver(BoundedTrace):
         wildcard = {"line": last.line, "export": last.export, "stars": len(examined)}
         reached = {**meta, "module": last.spec, "imported": name}
         return self._reached(last.target, reached, last.found, last.link, wildcard)
+
+    def star_excludes(self, origin: FileRow, name: str, stars: Sequence[Sequence[Any]]) -> bool:
+        """Whether no star import of ``origin`` (each ``[line, specifier]``) can bind ``name``:
+        every star's module resolves and its exports provably leave the name out.
+
+        Read for the HTTP pass, never a use: the export tables it reads are not charged to
+        ``origin``'s uses, so which uses resolve again after an edit does not change.
+        """
+        saved = self._reading, self._steps, self._reach
+        self._reading, self._steps, self._reach = [set()], 0, 0
+        try:
+            return all(
+                self._examine(origin, name, int(line), str(spec), False).verdict == _EXCLUDES
+                for line, spec in stars
+            )
+        finally:
+            self._reading, self._steps, self._reach = saved
 
     def _examine(
         self, origin: FileRow, name: str, line: int, spec: str, conditional: bool

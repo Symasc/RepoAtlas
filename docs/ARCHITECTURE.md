@@ -2056,6 +2056,10 @@ Until the pass proves one, it stays a pending claim that records the declaration
     - a chain of readable mounts at most 4 deep reaches an application. A FastAPI route is served at the chain's
       prefixes, the router's own prefix and its path. A blueprint is served at the mount's `url_prefix`, else its
       own, and only directly on an application.
+  - A path may also read one item of a module-level list or tuple of string literals that the module binds once,
+    at an integer-literal index (`f"/svc/{VERSIONS[0]}/health"`). A tuple cannot change; a list counts only when
+    the module reads it nowhere but at such an index, since any other read (a method call, an argument, an item
+    assignment) could change it. An imported sequence, a computed index and a slice are refused.
   - An application factory is a module-level function that constructs one application, bound once in it. Only the
     function's top-level mounts count: a conditional mount, or one on a parameter, is not read.
   - A mount that cannot be read (a dynamic prefix, `**kwargs`, `.mount()`, a blueprint in a blueprint) leaves its
@@ -2227,11 +2231,37 @@ Until the pass proves one, it stays a pending claim that records the declaration
   alternative's decision overwrites another's. The condition is never read; a branch without a literal, a missing
   `else` or a second binding leaves the request read as before. The star-import rule above applies the same way to
   the library imports, constants and clients a request is read through.
+  - A URL argument that is a bare function local is read as the value bound to it, as if written at the call, when
+    the function binds that name exactly once, by a plain `name = value`, in an earlier statement of the same block
+    as the call (or of a block enclosing it). A parameter, a `global` or `nonlocal` name, a loop or `with` target, a
+    `del`, an augmented or second assignment, a binding in a branch the call is outside of, and a read from a
+    nested function are not read. The request keeps the call's lines.
+  - A request helper's call is the request the helper makes. A helper is a module-level function bound once, or a
+    method its module-level class defines once, undecorated, that forwards one of its parameters (never rebound) as
+    the URL of a `requests`/`httpx` call, of a call through a library function it receives as a parameter
+    (`method(url)`, the function named at the call: `self._send(requests.post, url)`), or of another helper, at most
+    four helpers deep. Every request it forwards a parameter to must agree. A method is reached only as
+    `self.name(...)` from a method of the same class, read as the method that class defines (a subclass elsewhere
+    overriding it is not seen). A call with `*` or `**` arguments, or one whose arguments do not bind, is not read.
+  - A `requests`/`httpx` import that is its name's one binding, at module level, before a star import is read for
+    module-level request calls only: their claims (never per-file facts) name the library and the later stars, and
+    the global pass joins one only when every such star's module provably does not export the name (the same
+    export rules as declaration uses above); otherwise the claim is dropped before the join.
   - A client object (`requests.Session()`, `httpx.Client(...)`, `httpx.AsyncClient(...)`) is followed only where its
     binding is lexical: the name's one binding in the module, `name = C(...)` or `with C(...) as name`, constructed
     with no positional or starred argument and no `transport`, `mounts`, `app` or `event_hooks`, and read from the
     scope that binding lives in (the module, the function, or the `with` body). An attribute store on the name, or a
-    read of its `event_hooks` / `hooks`, discards it; a class-body, `self.x`, tuple or walrus binding is not read.
+    read of its `event_hooks` / `hooks`, discards it; a class-body, tuple or walrus binding is not read.
+  - A client an instance holds is read too: `self.x = <client>`, a top-level statement of the `__init__` of a
+    module-level class bound once, with no base, keyword, decorator, `__setattr__`, `__getattr__`,
+    `__getattribute__` or `__slots__`. Every store of any `.x` in the module must be such a binding, none deletes one,
+    and every read of one only reaches through it (`self.x.get(...)`), never its hooks. Calls are read in the class's
+    methods through their own unrebound first parameter, in `__init__` after the binding; a method is read
+    undecorated or under `property`, a property's `setter`/`getter`/`deleter`, or `functools`' `cache`,
+    `lru_cache` and `cached_property` -- never `staticmethod`, `classmethod` or another decorator. A subclass in
+    another module is not seen.
+  - `urljoin(base, path)` (`from urllib.parse import urljoin`, bound once) with a rooted `path` is read as the URL
+    it builds: on a stated base its origin plus the path, otherwise the base standing for the origin.
   - On such a client a literal absolute URL is read as a module-level call is. A rooted URL (`"/users"`,
     `f"/users/{uid}"`) is appended to an `httpx` `base_url` the source states (a literal, a module constant or an
     environment default: absolute, no query, fragment or credentials), as a join claim only. On a `base_url` the
@@ -2329,7 +2359,9 @@ the shape of a route this repository's indexed source serves. It is not which ho
 — that is configuration, read with search and inspect — and it is not which service owns the data, which nothing
 static establishes. Every response carries a fixed `basis` block saying so, and the negative statuses are named for
 what they are: `no_indexed_handler` and `no_indexed_caller` are absence **in this repository's index**, not absence
-in the source. The handler may be in another repository, behind an unproven mount (the row's `declared_matches`
+in the source. A provider row also carries, as `crossings`, the stored `linked` decisions from any repository whose
+handler and route are that row's (matched on the handler entity and on the endpoint's path below its deployment, since
+one handler object may serve many routes); with no matching caller in the repository its status is `linked_caller`. The handler may be in another repository, behind an unproven mount (the row's `declared_matches`
 names it), or in a construct not extracted at all — direct fetch, member-call clients, injected fetch
 implementations, concatenated paths, constant decorator paths. `coverage.limitations` lists each of those, counted
 from the rows where it can be counted and merely declared possible where it cannot.

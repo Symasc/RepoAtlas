@@ -495,3 +495,40 @@ def test_the_explorer_corpus_refuses_each_request_for_its_own_reason(
     assert [(c.status.value, c.decision_ref) for c in linked.crossings] == [
         ("linked", "hcd1-b208cc48f79ed1081fac")
     ]
+
+
+# -- the provider side of a link ------------------------------------------------------------
+
+
+def test_each_link_is_on_the_one_provider_row_it_reached(joined: Workspace) -> None:
+    """A link from another repository is on the route its handler serves, and the row says
+    so: ``linked_caller`` where no caller of its own repository matches the route."""
+    linked = {
+        row.decision_ref: row
+        for row in joined.knowledge.list_http_call_decisions()
+        if row.decision == CrossingStatus.LINKED
+    }
+    assert linked
+    shown: list[str] = []
+    for repository in ("accounts", "billing", "portal"):
+        response = _ask(joined, repository, role=OperationRole.PROVIDER)
+        for row in response.operations:
+            shown.extend(c.decision_ref for c in row.crossings)
+            if row.crossings and not row.counterparts:
+                assert row.status is OperationStatus.LINKED_CALLER
+            if not row.crossings and not row.counterparts:
+                assert row.status is OperationStatus.NO_INDEXED_CALLER
+    assert sorted(shown) == sorted(linked)
+
+    own = _ask(joined, "accounts", role=OperationRole.PROVIDER)
+    [row] = [r for r in own.operations if r.entity and ":get_user:" in r.entity]
+    assert row.status is OperationStatus.LINKED_CALLER
+    load_user = next(c for c in row.crossings if c.chain[0].provenance == ())
+    # The caller's place is portal's, so repository scope withholds it ...
+    assert load_user.chain[0].withheld
+    # ... and cross_repository shows where the request is made.
+    across = _ask(joined, "accounts", role=OperationRole.PROVIDER, cross_repository=True)
+    [row] = [r for r in across.operations if r.entity and ":get_user:" in r.entity]
+    assert ("portal", "client.py", LOAD_USER_CALL_LINE) in {
+        (p.repository, p.path, p.line_start) for c in row.crossings for p in c.chain[0].provenance
+    }

@@ -92,6 +92,11 @@ SERVED_ROUTES = "served"
 HTTP_CLIENT_CALL = "http-client-call"
 #: The ``base`` of an :data:`HTTP_CLIENT_CALL` whose host the source does not state.
 BASE_UNKNOWN = "unknown"
+#: On an :data:`HTTP_CLIENT_CALL`: the library name the request is made through, which only a
+#: later star import could have rebound, and those stars as JSON ``[[line, specifier], ...]``.
+#: The global pass keeps the claim only when no star's module exports the name.
+STAR_NAME = "star_name"
+STAR_IMPORTS = "stars"
 
 #: A Python application, router or blueprint a module constructs: what it is, its own
 #: prefix, and where the same module mounts it. Routes and mounts elsewhere name it.

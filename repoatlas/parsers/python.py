@@ -636,7 +636,16 @@ class PythonParser:
     #    submodule only when the package and module exist in-repository.
     # 35: module values retain explicit annotations for direct receiver-method lookup; decorated
     #    methods are marked so their binding semantics are not assumed.
-    version = f"35+{interpreter_tag()}"
+    # 36: a route path, prefix or composed constant reads ``NAME[<int>]`` of a module list or
+    #    tuple of string literals bound once (a list only when read nowhere but at a literal index).
+    # 37: a request's URL argument naming a function local bound once, earlier in the same
+    #    block, is read as the value bound to it.
+    # 38: a request through ``requests``/``httpx`` imported once before a star import is a claim
+    #    the global pass keeps only when no star exports the name; a call of a request helper
+    #    (a function or own-class method forwarding its URL parameter) is the request it makes.
+    # 39: a client an undecorated ``__init__`` binds on the instance is read in its class's methods
+    #    through ``self``; ``urljoin(base, "/rooted")`` is read as the URL it builds.
+    version = f"39+{interpreter_tag()}"
     language = "Python"
 
     def supports(self, path: Path) -> bool:

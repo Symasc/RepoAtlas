@@ -71,7 +71,7 @@ class OperationRole(StrEnum):
 class OperationStatus(StrEnum):
     """What one row is, in indexed static facts of one repository.
 
-    The first five are callers, the last three providers. None of them is a
+    The first five are callers, the last four providers. None of them is a
     statement about the whole system: "no indexed handler" is absence in the
     index, and so is "no indexed caller".
     """
@@ -90,7 +90,11 @@ class OperationStatus(StrEnum):
     JOIN_ONLY = "join_only"
     #: A route served here that an indexed caller in this repository reaches.
     CALLED = "called"
-    #: A route served here that no indexed caller in this repository reaches.
+    #: A route served here that no indexed caller in this repository reaches, but that the
+    #: workspace join linked a request to, from this or another repository. Its
+    #: ``crossings`` are those links.
+    LINKED_CALLER = "linked_caller"
+    #: A route served here that no indexed caller reaches, here or through a linked request.
     NO_INDEXED_CALLER = "no_indexed_caller"
     #: A route declared here whose mount is not proven; ``detail`` says why.
     DECLARED = "declared"
@@ -588,7 +592,8 @@ class HttpOperation(BaseModel):
     composed: bool = False
     evidence_id: EvidenceId | None = None
     #: The workspace join's decisions for the requests this caller row makes, by
-    #: ``decision_ref``. Its ``status`` is unchanged by them.
+    #: ``decision_ref``. Its ``status`` is unchanged by them. On a provider row: the linked
+    #: requests, from any repository, that reached this route's handler.
     crossings: tuple[HttpCrossing, ...] = ()
     #: A provider row's lifecycle and the reason a stage failed. Set only with
     #: ``include_diagnostics``.
@@ -660,7 +665,8 @@ class OperationSummary(BaseModel):
     total: int = 0
     by_status: dict[str, int] = Field(default_factory=dict)
     by_role: dict[str, int] = Field(default_factory=dict)
-    #: Crossings by decision, over the same rows.
+    #: Crossings by decision, over the same rows: the requests callers make (a provider
+    #: row's arriving links are the same decisions, counted once, on their caller).
     by_crossing: dict[str, int] = Field(default_factory=dict)
 
 

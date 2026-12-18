@@ -5,7 +5,9 @@ module hid a route, a mount and a client the module proves independently of it. 
 Python's own: a star is one more possible binding of each module-level name it could rebind. A
 name its statement certainly binds *after* the star, with nothing reading the name before that,
 keeps its one binding; a name bound before the star, bound conditionally, or read before its
-binding is unproven, and unproven yields nothing. The star never imports anything it names: no
+binding is unproven, and unproven yields nothing -- save a ``requests``/``httpx`` import bound once
+before the star, whose module-level requests become claims the global pass keeps only when no
+star's module exports the name. The star never imports anything it names: no
 module is resolved, run or listed (V1_SPEC §17).
 
 Half of this file is what the star still refuses, and the other half is what it no longer does.
@@ -182,7 +184,10 @@ def test_a_star_in_a_module_level_try_is_a_star_at_its_position() -> None:
 def test_order_on_one_line_is_python_s_order() -> None:
     call = "def load(): return requests.get('https://api.example.com/users')\n"
     before = "import requests; " + STAR + "\n" + call
-    assert _http(before) == []
+    # No per-file fact: only a claim the global pass keeps if the star cannot rebind ``requests``.
+    assert _fact_keys(before) == set()
+    [claim] = _claims(before)
+    assert claim.meta["star_name"] == "requests"
     assert _reasons(before) == {"requests": AFTER}
     after = STAR + "; import requests\n" + call
     assert len(_fact_keys(after)) == 2
@@ -324,7 +329,12 @@ def test_a_star_import_before_everything_changes_no_fact(source: str) -> None:
 def test_a_star_import_after_everything_refuses_every_module_binding(source: str) -> None:
     assert _related(source) != []
     remaining = _related(source + "\n" + STAR + "\n")
-    assert all(r.meta.get(PENDING_FACT) == PYTHON_SCRIPT for r in remaining), remaining
+    # What remains is the script claim, and request claims conditioned on the star.
+    assert all(
+        r.meta.get(PENDING_FACT) == PYTHON_SCRIPT
+        or (r.meta.get(PENDING_FACT) == HTTP_CLIENT_CALL and "star_name" in r.meta)
+        for r in remaining
+    ), remaining
 
 
 @pytest.mark.parametrize(

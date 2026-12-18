@@ -151,6 +151,8 @@ from repoatlas.parsers.http_facts import (
     PYTHON_RECEIVER,
     PYTHON_ROUTE,
     PYTHON_SCRIPT,
+    STAR_IMPORTS,
+    STAR_NAME,
     http_reference,
     pending_reference,
 )
@@ -187,6 +189,10 @@ _HTTPX_CONSTRUCTORS = frozenset({"httpx.Client", "httpx.AsyncClient"})
 _REDIRECTING_KEYWORDS = frozenset({"transport", "mounts", "app", "event_hooks"})
 #: Attributes whose read makes a client unprovable: a hook can rewrite any request.
 _HOOK_ATTRIBUTES = frozenset({"event_hooks", "hooks"})
+#: Class-body names that can change what an instance attribute holds when it is read or set.
+#: ``functools`` decorators that call a method with the instance as its first argument.
+_CACHING_DECORATORS = frozenset({"cache", "lru_cache", "cached_property"})
+_ATTRIBUTE_HOOKS = frozenset({"__setattr__", "__getattr__", "__getattribute__", "__slots__"})
 #: Client objects one module may have before none is read.
 _MAX_INSTANCES = 32
 #: A string inside a base expression shown with a claim: a name, a key, a setting.
@@ -408,6 +414,7 @@ _TOO_DEEP = "depth-exceeded"
 _TOO_MANY_PARTS = "too-many-parts"
 _TOO_LONG = "too-long"
 _TOO_NESTED = "nesting-too-deep"
+_OUT_OF_RANGE = "index-out-of-range"
 _SHADOWED = "shadowed-in-function"
 _PREFIX_IMPORTED = "prefix-imported"
 _INVALID_PREFIX = "invalid-prefix"
@@ -621,6 +628,161 @@ def _is_name(node: ast.AST | None, name: str) -> bool:
     return isinstance(node, ast.Name) and node.id == name
 
 
+def _literal_items(node: ast.expr | None) -> tuple[str, ...] | None:
+    """The items of a list or tuple display holding string literals only, else ``None``."""
+    if not isinstance(node, ast.List | ast.Tuple):
+        return None
+    items = tuple(
+        item.value
+        for item in node.elts
+        if isinstance(item, ast.Constant) and isinstance(item.value, str)
+    )
+    return items if len(items) == len(node.elts) else None
+
+
+def _literal_index(node: ast.expr) -> int | None:
+    """An index written as an integer literal, ``0`` or ``-1``; never a bool, name or slice."""
+    sign = 1
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        sign, node = -1, node.operand
+    if isinstance(node, ast.Constant) and type(node.value) is int:
+        return sign * node.value
+    return None
+
+
+def _read_only_by_index(tree: ast.Module, name: str) -> bool:
+    """Whether every read of ``name`` in the module is ``name[<integer literal>]``.
+
+    Any other read -- a method call, an argument, an item assignment or deletion -- could
+    change a list, so the list is not one whose items are known.
+    """
+    indexed = {
+        id(node.value)
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Subscript)
+        and isinstance(node.ctx, ast.Load)
+        and _is_name(node.value, name)
+        and _literal_index(node.slice) is not None
+    }
+    return all(
+        id(node) in indexed
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Name) and node.id == name and isinstance(node.ctx, ast.Load)
+    )
+
+
+def _own_scope(nodes: Iterable[ast.AST]) -> Iterator[ast.AST]:
+    """Every node under ``nodes`` in their own function scope.
+
+    An inner definition contributes itself (it binds its name) and its headers, a lambda its
+    defaults, a comprehension only its ``:=`` expressions; nothing else inside them is here.
+    """
+    pending = list(nodes)
+    while pending:
+        current = pending.pop()
+        yield current
+        if isinstance(current, _DEFINITIONS):
+            pending.extend(_headers(current))
+        elif isinstance(current, ast.Lambda):
+            pending.extend(_defaults(current.args))
+        elif isinstance(current, _COMPREHENSIONS):
+            pending.extend(inner for inner in ast.walk(current) if isinstance(inner, ast.NamedExpr))
+        else:
+            pending.extend(ast.iter_child_nodes(current))
+
+
+def _single_binding(statement: ast.stmt) -> tuple[str, ast.expr] | None:
+    """``name = value`` or ``name: T = value``, with one plain name as its only target."""
+    if (
+        isinstance(statement, ast.Assign)
+        and len(statement.targets) == 1
+        and isinstance(statement.targets[0], ast.Name)
+    ):
+        return statement.targets[0].id, statement.value
+    if (
+        isinstance(statement, ast.AnnAssign)
+        and isinstance(statement.target, ast.Name)
+        and statement.value is not None
+    ):
+        return statement.target.id, statement.value
+    return None
+
+
+def _parameters(function: ast.FunctionDef | ast.AsyncFunctionDef) -> list[str]:
+    arguments = function.args
+    return [
+        argument.arg
+        for argument in (
+            *arguments.posonlyargs,
+            *arguments.args,
+            *arguments.kwonlyargs,
+            *(extra for extra in (arguments.vararg, arguments.kwarg) if extra is not None),
+        )
+    ]
+
+
+def _scope_bindings(
+    function: ast.FunctionDef | ast.AsyncFunctionDef,
+) -> tuple[Counter[str], set[str]]:
+    """What a function's own scope binds: how often each name is stored or deleted, and every
+    name bound or declared any other way (a definition, an import, an ``except`` or ``match``
+    capture, ``global``, ``nonlocal``). Parameters are not counted."""
+    counts: Counter[str] = Counter()
+    others: set[str] = set()
+    for node in _own_scope(function.body):
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            counts[node.id] += 1
+        elif isinstance(node, (ast.Global, ast.Nonlocal)):
+            others.update(node.names)
+        elif isinstance(node, _DEFINITIONS):
+            others.add(node.name)
+        elif isinstance(node, ast.alias):
+            others.add((node.asname or node.name).split(".")[0])
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            others.add(node.name)
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            others.add(node.rest)
+    return counts, others
+
+
+def _local_values(function: ast.FunctionDef | ast.AsyncFunctionDef) -> dict[int, ast.expr]:
+    """Each read of a local this function binds once → the expression bound to it.
+
+    The binding is a plain ``name = value`` the function makes nowhere else (no parameter,
+    ``global``, ``nonlocal``, loop target, import, ``del`` or second assignment of it), and the
+    read sits in a later statement of the same block, so the binding certainly ran before it.
+    A value that reads its own name is never one.
+    """
+    nodes = list(_own_scope(function.body))
+    counts, excluded = _scope_bindings(function)
+    excluded.update(_parameters(function))
+    blocks: list[list[ast.stmt]] = [function.body]
+    for node in nodes:
+        if isinstance(node, _DEFINITIONS):
+            continue
+        for attribute in ("body", "orelse", "finalbody"):
+            block = getattr(node, attribute, None)
+            if isinstance(block, list) and block and isinstance(block[0], ast.stmt):
+                blocks.append(block)
+    found: dict[int, ast.expr] = {}
+    for block in blocks:
+        for index, statement in enumerate(block):
+            binding = _single_binding(statement)
+            if binding is None:
+                continue
+            name, value = binding
+            if (
+                counts[name] != 1
+                or name in excluded
+                or any(_is_name(node, name) for node in ast.walk(value))
+            ):
+                continue
+            for node in _own_scope(block[index + 1 :]):
+                if isinstance(node, ast.Name) and node.id == name:
+                    found[id(node)] = value
+    return found
+
+
 def _binds_directly(statement: ast.stmt, name: str) -> bool:
     """Whether running ``statement`` itself binds ``name`` (its nested statements aside)."""
     if isinstance(statement, (ast.Import, ast.ImportFrom)):
@@ -740,6 +902,100 @@ def _star_unproven(tree: ast.Module, stars: list[ast.ImportFrom]) -> dict[str, s
         ):
             unproven[name] = _STAR_READ_BEFORE_BINDING
     return unproven
+
+
+def _star_libraries(
+    tree: ast.Module,
+    stars: list[ast.ImportFrom],
+    unproven: Mapping[str, str],
+    counts: Counter[str],
+) -> dict[str, tuple[str, str]]:
+    """Client-library imports that only a later star import leaves unproven.
+
+    Local name → (what it names: ``requests`` for ``import requests``, ``requests.get`` for
+    ``from requests import get``; the stars after it, as JSON ``[[line, specifier], ...]``).
+    The import is a module-level statement, the name's one binding in the module. Whether a
+    star rebinds it is a question for the global pass, which reads the star modules' exports.
+    """
+    found: dict[str, tuple[str, str]] = {}
+    for statement in tree.body:
+        if isinstance(statement, ast.Import):
+            named = [
+                (alias.asname or alias.name, alias.name)
+                for alias in statement.names
+                if alias.name in _CLIENT_LIBRARIES
+            ]
+        elif (
+            isinstance(statement, ast.ImportFrom)
+            and not statement.level
+            and statement.module in _CLIENT_LIBRARIES
+        ):
+            named = [
+                (alias.asname or alias.name, f"{statement.module}.{alias.name}")
+                for alias in statement.names
+                if alias.name != "*"
+            ]
+        else:
+            continue
+        at = _position(statement)
+        later = [
+            [star.lineno, "." * star.level + (star.module or "")]
+            for star in stars
+            if _position(star) > at
+        ]
+        for local, target in named:
+            if unproven.get(local) == _STAR_AFTER_BINDING and counts[local] == 1 and later:
+                found[local] = (target, json.dumps(later))
+    return found
+
+
+@dataclass(frozen=True, slots=True)
+class _Wrapper:
+    """What a request helper does with the URL it is given.
+
+    ``url`` is the parameter forwarded, unchanged, as a request's URL. The request is made by
+    ``library`` with ``method``, or -- with ``verb`` -- by the library function that parameter
+    receives (``method(url)``).
+    """
+
+    url: str
+    method: str | None = None
+    library: str | None = None
+    verb: str | None = None
+
+
+#: A request helper's key: (its class, or ``None`` for a module function; its name).
+_HelperKey = tuple[str | None, str]
+#: How many helpers deep a request is followed: a call through more is not read.
+_MAX_WRAPPER_HOPS = 4
+
+
+def _bind_arguments(
+    call: ast.Call, target: ast.FunctionDef | ast.AsyncFunctionDef, *, method: bool
+) -> dict[str, ast.expr] | None:
+    """Parameter → the argument a call passes it, or ``None`` when that cannot be told: a
+    starred or ``**`` argument, too many positionals, an unknown or repeated keyword. A
+    method's first parameter is its receiver, passed by the call's ``self.``."""
+    if any(isinstance(argument, ast.Starred) for argument in call.args) or any(
+        keyword.arg is None for keyword in call.keywords
+    ):
+        return None
+    arguments = target.args
+    positional = [argument.arg for argument in (*arguments.posonlyargs, *arguments.args)]
+    if method:
+        if not positional:
+            return None
+        positional = positional[1:]
+    if len(call.args) > len(positional):
+        return None
+    bound = dict(zip(positional, call.args, strict=False))
+    by_keyword = {argument.arg for argument in (*arguments.args, *arguments.kwonlyargs)}
+    for keyword in call.keywords:
+        assert keyword.arg is not None
+        if keyword.arg in bound or keyword.arg not in by_keyword:
+            return None
+        bound[keyword.arg] = keyword.value
+    return bound
 
 
 @dataclass(frozen=True, slots=True)
@@ -2020,6 +2276,12 @@ class PythonHttp:
     """What one module proves about HTTP, and the facts that follow from it."""
 
     def __init__(self, tree: ast.Module) -> None:
+        #: Read of a function local → the one expression bound to it, built on first use.
+        self._local_values: dict[int, ast.expr] | None = None
+        #: Call of a request helper → (method, library, the URL argument), built on first use.
+        self._wrapped: dict[int, tuple[str, str, ast.expr]] | None = None
+        self._scopes: dict[int, tuple[Counter[str], set[str]]] = {}
+        self._star_libraries: dict[str, tuple[str, str]] = {}
         #: Local name → module, for ``import requests [as r]``.
         self._modules: dict[str, str] = {}
         #: Local name → ``module.attr``, for ``from fastapi import FastAPI``.
@@ -2027,6 +2289,10 @@ class PythonHttp:
         self._receivers: dict[str, _Receiver] = {}
         #: Module constant → (its literal value, its line), each bound exactly once.
         self._constants: dict[str, tuple[str, int]] = {}
+        #: Module list or tuple of string literals → (its items, its line), bound exactly once;
+        #: a list only when the module reads it nowhere but at a literal index, so nothing in
+        #: the module can change it. A path reads one item: ``f"/{VERSIONS[0]}/health"``.
+        self._sequences: dict[str, tuple[tuple[str, ...], int]] = {}
         #: Module constant composed from literals and other names, each bound exactly once:
         #: ``USERS = f"{BASE}/users"``. Never in ``_constants``, and nothing that reads one
         #: (a route path, a prefix, a request's URL, a client's base) ever writes it there.
@@ -2064,6 +2330,12 @@ class PythonHttp:
         self._lists: dict[str, list[ast.expr]] = {}
         #: Client objects whose binding is lexical, by their one name.
         self._clients: dict[str, _ClientInstance] = {}
+        #: ``self.attr.method(...)`` call → the client a class's ``__init__`` binds there.
+        self._self_calls: dict[int, _ClientInstance] = {}
+        #: Local names bound once to ``urllib.parse.urljoin``.
+        self._urljoins: set[str] = set()
+        #: ``functools`` itself, and names imported from it, each bound once.
+        self._functools: set[str] = set()
         #: The line of a module-level ``if __name__ == "__main__":``, when there is one.
         self._script = next(
             (statement.lineno for statement in tree.body if _main_guard(statement)), None
@@ -2116,6 +2388,9 @@ class PythonHttp:
         if unproven is None:
             self.star_unproven = None
             return
+        #: Library name → (what it names, the stars that may rebind it): read only for a
+        #: module-level request call, whose claim the global pass keeps or drops.
+        self._star_libraries = _star_libraries(tree, stars, unproven, counts)
         for name in unproven:
             counts[name] += 1
         self.star_unproven = unproven
@@ -2161,6 +2436,25 @@ class PythonHttp:
                     if local in self._imported:
                         self._positions[local] = _position(statement)
         self._lists = _literal_lists(tree.body, counts, tree)
+        for statement in tree.body:
+            if isinstance(statement, ast.ImportFrom) and statement.module == "functools":
+                self._functools.update(
+                    alias.asname or alias.name
+                    for alias in statement.names
+                    if not alias.asname and counts[alias.name] == 1
+                )
+            elif isinstance(statement, ast.Import):
+                self._functools.update(
+                    "functools"
+                    for alias in statement.names
+                    if alias.name == "functools" and not alias.asname and counts["functools"] == 1
+                )
+            if isinstance(statement, ast.ImportFrom) and statement.module == "urllib.parse":
+                self._urljoins.update(
+                    alias.asname or alias.name
+                    for alias in statement.names
+                    if alias.name == "urljoin" and counts[alias.asname or alias.name] == 1
+                )
 
     def _read_aliases(self, tree: ast.Module, counts: Counter[str]) -> None:
         """``s = sub``, one hop from an imported application, read for ``mount`` only.
@@ -3908,6 +4202,14 @@ class PythonHttp:
             if text is not None and counts[name] == 1:
                 self._constants[name] = (text, statement.lineno)
                 self._positions[name] = _position(statement)
+            items = _literal_items(value)
+            if (
+                items is not None
+                and counts[name] == 1
+                and (isinstance(value, ast.Tuple) or _read_only_by_index(tree, name))
+            ):
+                self._sequences[name] = (items, statement.lineno)
+                self._positions[name] = _position(statement)
             default = self._env_default(value) if value is not None else None
             if default is not None and counts[name] == 1:
                 self._env_defaults[name] = (default, statement.lineno)
@@ -3936,7 +4238,7 @@ class PythonHttp:
                 name, value = statement.target.id, statement.value
             else:
                 continue
-            if name in self._constants:
+            if name in self._constants or name in self._sequences:
                 continue
             if counts[name] != 1:
                 self.value_refusals[name] = (
@@ -4305,9 +4607,10 @@ class PythonHttp:
 
         Accepted: a string literal; an f-string whose substitutions are names, with no
         conversion and no format spec; ``+`` of two accepted operands, at most
-        :data:`_MAX_STRING_DEPTH` deep; and a name or ``module.NAME``, by
-        :meth:`_named_part`. Anything else -- a call, ``os.environ[...]``, ``.format``,
-        ``%``, a conditional expression -- depends on a program that is never run.
+        :data:`_MAX_STRING_DEPTH` deep; a name or ``module.NAME``, by
+        :meth:`_named_part`; and ``NAME[0]``, by :meth:`_indexed_part`. Anything else -- a
+        call, ``os.environ[...]``, ``.format``, ``%``, a conditional expression -- depends on
+        a program that is never run.
         """
         if node is None:
             return _Unknown(_UNSUPPORTED)
@@ -4327,6 +4630,8 @@ class PythonHttp:
             return right if isinstance(right, _Unknown) else _joined(left, right)
         if isinstance(node, (ast.Name, ast.Attribute)):
             return self._named_part(node, mode, at, shadow)
+        if isinstance(node, ast.Subscript):
+            return self._indexed_part(node, mode, at, shadow)
         return _Unknown(_UNSUPPORTED)
 
     def _interpolated(
@@ -4340,9 +4645,12 @@ class PythonHttp:
                 # `f"{A=}"` is a literal "A=" and a repr conversion: it lands here too.
                 if piece.conversion != -1 or piece.format_spec is not None:
                     return _Unknown(_CONVERSION)
-                if not isinstance(piece.value, (ast.Name, ast.Attribute)):
+                if isinstance(piece.value, ast.Subscript):
+                    addition = self._indexed_part(piece.value, mode, at, shadow)
+                elif isinstance(piece.value, (ast.Name, ast.Attribute)):
+                    addition = self._named_part(piece.value, mode, at, shadow)
+                else:
                     return _Unknown(_UNSUPPORTED)
-                addition = self._named_part(piece.value, mode, at, shadow)
             else:
                 return _Unknown(_UNSUPPORTED)
             if isinstance(addition, _Unknown):
@@ -4397,6 +4705,35 @@ class PythonHttp:
         if name in (self.star_unproven or ()):
             return _Unknown(_STAR_MAY_REBIND)
         return _Unknown(_REBOUND if self._counts[name] > 1 else _UNKNOWN_NAME)
+
+    def _indexed_part(
+        self,
+        node: ast.Subscript,
+        mode: str,
+        at: _Position | None,
+        shadow: Counter[str] | None,
+    ) -> _Proven | _Unknown:
+        """One item of a module list or tuple of string literals, at a literal index.
+
+        Read like a literal constant: ``VERSIONS[0]`` is the item's text, with the sequence's
+        line as its source. An imported sequence, a name the module does not hold as one, a
+        computed index or a slice is refused as unsupported, as any subscript was before.
+        """
+        if not isinstance(node.value, ast.Name):
+            return _Unknown(_UNSUPPORTED)
+        name = node.value.id
+        if shadow is not None and shadow[name]:
+            return _Unknown(_SHADOWED)
+        index = _literal_index(node.slice)
+        found = self._sequences.get(name)
+        if index is None or found is None:
+            return _Unknown(_UNSUPPORTED)
+        items, line = found
+        if not -len(items) <= index < len(items):
+            return _Unknown(_OUT_OF_RANGE)
+        if not self._read_in_order(name, mode, at, composed=False):
+            return _Unknown(_UNORDERED)
+        return _Proven([["t", items[index]]], ((name, line),), 0, False)
 
     def _read_in_order(self, name: str, mode: str, at: _Position | None, *, composed: bool) -> bool:
         """Whether ``name`` is bound before a read at ``at``, where the mode asks it.
@@ -4588,8 +4925,18 @@ class PythonHttp:
         if client is not None:
             return self._client_references(call, client, source_symbol)
         resolved = self._resolve(call.func)
+        star = self._star_library(call.func) if resolved is None else None
+        if star is not None:
+            resolved = star[0]
         if resolved is None:
-            return []
+            wrapped = self._wrapper_calls().get(id(call))
+            if wrapped is None:
+                return []
+            method, library, url_node = wrapped
+            end = max(call.lineno, url_node.end_lineno or url_node.lineno)
+            return self._request_references(
+                url_node, method, call.lineno, end, library, source_symbol
+            )
         library, _, function = resolved.partition(".")
         if library not in _CLIENT_LIBRARIES or any(
             isinstance(arg, ast.Starred) for arg in call.args
@@ -4599,17 +4946,61 @@ class PythonHttp:
         if request is None:
             return []
         method, url_node, end = request
+        found = self._request_references(url_node, method, call.lineno, end, library, source_symbol)
+        if star is None:
+            return found
+        # Only the global pass can say whether a star rebinds the library: no per-file fact,
+        # and each claim names what that pass must check.
+        _, local, stars = star
+        return [
+            reference.model_copy(
+                update={"meta": {**reference.meta, STAR_NAME: local, STAR_IMPORTS: stars}}
+            )
+            for reference in found
+            if PENDING_FACT in reference.meta
+        ]
+
+    def _star_library(self, node: ast.expr) -> tuple[str, str, str] | None:
+        """``(module.attr, local name, stars)`` for a callee named through a library import
+        only a later star import could rebind (:func:`_star_libraries`), else ``None``."""
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            local, attribute = node.value.id, node.attr
+        elif isinstance(node, ast.Name):
+            local, attribute = node.id, None
+        else:
+            return None
+        found = self._star_libraries.get(local)
+        if found is None:
+            return None
+        target, stars = found
+        if attribute is None and "." in target:
+            return target, local, stars
+        if attribute is not None and "." not in target:
+            return f"{target}.{attribute}", local, stars
+        return None
+
+    def _request_references(
+        self,
+        url_node: ast.expr,
+        method: str,
+        start: int,
+        end: int,
+        library: str,
+        source_symbol: str | None,
+    ) -> list[ParsedReference]:
+        """What a module-level library request to ``url_node`` provably makes."""
+        url_node = self._local_value(url_node)
         url = static_string(url_node)
         if url is None:
             # Not literal: at most a claim for the join, never a per-file fact.
             return self._read_claims(
-                url_node, method, call.lineno, end, library, source_symbol, unread_host=True
+                url_node, method, start, end, library, source_symbol, unread_host=True
             )
         target = http.client_target(url)
         # Neither library resolves a relative URL: it names no request at all.
         if target is None or target.url is None or target.origin is None:
             return []
-        return self._literal_references(target, method, call.lineno, end, library, source_symbol)
+        return self._literal_references(target, method, start, end, library, source_symbol)
 
     @staticmethod
     def _request_of(call: ast.Call, function: str) -> tuple[str, ast.expr, int] | None:
@@ -4632,6 +5023,258 @@ class PythonHttp:
             node.end_lineno or node.lineno for node in (url_node, method_node) if node is not None
         )
         return method, url_node, end
+
+    def _local_value(self, node: ast.expr) -> ast.expr:
+        """The expression a request's URL argument stands for: itself, or -- for a function
+        local bound once before it (:func:`_local_values`) -- the value bound, read as if
+        written at the call. The call keeps its own lines. A ``urljoin`` either way is read as
+        the URL it builds (:meth:`_joined_url`)."""
+        if not isinstance(node, ast.Name):
+            return self._joined_url(node) or node
+        if self._local_values is None:
+            self._local_values = {}
+            for function in ast.walk(self._tree):
+                if isinstance(function, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    self._local_values.update(_local_values(function))
+        found = self._local_values.get(id(node), node)
+        return self._joined_url(found) or found
+
+    def _joined_url(self, node: ast.expr) -> ast.expr | None:
+        """``urljoin(base, path)`` with a rooted ``path``, as the URL it builds, else ``None``.
+
+        A rooted path replaces the base's own path and keeps its origin. On a base the source
+        states (a literal or module constant naming an absolute URL) that is ``origin + path``;
+        on any other base it is ``f"{base}<path>"``, the base standing for the origin, which is
+        all a request on an unstated host is read for.
+        """
+        if not (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in self._urljoins
+            and len(node.args) == 2
+            and not node.keywords
+            and not any(isinstance(arg, ast.Starred) for arg in node.args)
+        ):
+            return None
+        base, path = node.args
+        text = static_string(path)
+        if text is not None:
+            pieces: list[ast.expr] = [ast.Constant(text)]
+        elif (
+            isinstance(path, ast.JoinedStr)
+            and path.values
+            and isinstance(path.values[0], ast.Constant)
+            and isinstance(path.values[0].value, str)
+        ):
+            text, pieces = path.values[0].value, list(path.values)
+        else:
+            return None
+        if not text.startswith("/") or text.startswith("//"):
+            return None
+        stated = static_string(base)
+        if stated is None and isinstance(base, ast.Name) and base.id in self._constants:
+            stated = self._constants[base.id][0]
+        if stated is not None:
+            target = http.client_target(stated)
+            if target is None or target.origin is None:
+                return None
+            head: ast.expr = ast.Constant(target.origin)
+        else:
+            head = ast.FormattedValue(value=base, conversion=-1, format_spec=None)
+        built = ast.JoinedStr(values=[head, *pieces])
+        return ast.fix_missing_locations(ast.copy_location(built, node))
+
+    # -- request helpers --------------------------------------------------------------
+
+    def _wrapper_calls(self) -> dict[int, tuple[str, str, ast.expr]]:
+        """Each call of a request helper with the request it makes there: method, library and
+        the URL argument, read at the call as a direct request's would be.
+
+        A helper is a module-level function bound once in the module, or a method its
+        module-level class defines once, undecorated either way, that forwards one of its
+        parameters unchanged as the URL of a ``requests``/``httpx`` call, of a call through a
+        library function it is passed (``method(url)``), or of another helper; at most
+        :data:`_MAX_WRAPPER_HOPS` deep, and every request it can forward agrees. A method is
+        reached only as ``self.name(...)`` from a method of the same class: the one its class
+        defines, as written.
+        """
+        if self._wrapped is not None:
+            return self._wrapped
+        self._wrapped = {}
+        functions: dict[_HelperKey, ast.FunctionDef | ast.AsyncFunctionDef] = {}
+        for statement in self._tree.body:
+            if isinstance(statement, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if self._counts[statement.name] == 1:
+                    functions[(None, statement.name)] = statement
+            elif isinstance(statement, ast.ClassDef):
+                defined = Counter(name for item in statement.body for name in _bound_names(item))
+                for item in statement.body:
+                    if (
+                        isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                        and defined[item.name] == 1
+                    ):
+                        functions[(statement.name, item.name)] = item
+        summaries: dict[_HelperKey, _Wrapper] = {}
+        for _ in range(_MAX_WRAPPER_HOPS):
+            found = {
+                key: summary
+                for key, function in functions.items()
+                if key not in summaries and not function.decorator_list
+                if (summary := self._summary(key[0], function, functions, summaries)) is not None
+            }
+            if not found:
+                break
+            summaries.update(found)
+        if not summaries:
+            return self._wrapped
+        for (owner, _), function in functions.items():
+            stable = self._stable(function)
+            for node in _own_scope(function.body):
+                if not isinstance(node, ast.Call):
+                    continue
+                through = self._helper_call(node, owner, function, functions, summaries)
+                if through is None:
+                    continue
+                summary, bound = through
+                url = bound.get(summary.url)
+                if url is None or (isinstance(url, ast.Name) and url.id in stable):
+                    # Forwarded again: the request is read where the URL is written.
+                    continue
+                request = self._helper_request(summary, bound)
+                if request is not None:
+                    self._wrapped[id(node)] = (*request, url)
+        return self._wrapped
+
+    def _stable(self, function: ast.FunctionDef | ast.AsyncFunctionDef) -> set[str]:
+        """The parameters a function never rebinds."""
+        counts, others = self._bindings(function)
+        return {name for name in _parameters(function) if not counts[name] and name not in others}
+
+    def _bindings(
+        self, function: ast.FunctionDef | ast.AsyncFunctionDef
+    ) -> tuple[Counter[str], set[str]]:
+        """:func:`_scope_bindings`, read once per function."""
+        found = self._scopes.get(id(function))
+        if found is None:
+            found = self._scopes[id(function)] = _scope_bindings(function)
+        return found
+
+    def _helper_call(
+        self,
+        call: ast.Call,
+        owner: str | None,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        functions: Mapping[_HelperKey, ast.FunctionDef | ast.AsyncFunctionDef],
+        summaries: Mapping[_HelperKey, _Wrapper],
+    ) -> tuple[_Wrapper, dict[str, ast.expr]] | None:
+        """The helper ``call`` (inside ``function``) reaches, with its arguments bound."""
+        callee = call.func
+        if isinstance(callee, ast.Name):
+            counts, others = self._bindings(function)
+            if counts[callee.id] or callee.id in others or callee.id in _parameters(function):
+                return None
+            key: _HelperKey = (None, callee.id)
+            method = False
+        elif (
+            owner is not None
+            and isinstance(callee, ast.Attribute)
+            and isinstance(callee.value, ast.Name)
+            and not function.decorator_list
+        ):
+            positional = [*function.args.posonlyargs, *function.args.args]
+            receiver = positional[0].arg if positional else None
+            if callee.value.id != receiver or receiver not in self._stable(function):
+                return None
+            key, method = (owner, callee.attr), True
+        else:
+            return None
+        summary = summaries.get(key)
+        target = functions.get(key)
+        if summary is None or target is None:
+            return None
+        bound = _bind_arguments(call, target, method=method)
+        return None if bound is None else (summary, bound)
+
+    def _helper_request(
+        self, summary: _Wrapper, bound: Mapping[str, ast.expr]
+    ) -> tuple[str, str] | None:
+        """(method, library) of the request a helper makes with these arguments."""
+        if summary.method is not None and summary.library is not None:
+            return summary.method, summary.library
+        verb = bound.get(summary.verb) if summary.verb is not None else None
+        resolved = self._resolve(verb) if verb is not None else None
+        if resolved is None:
+            return None
+        library, _, function = resolved.partition(".")
+        method = _CLIENT_VERBS.get(function)
+        if library not in _CLIENT_LIBRARIES or method is None:
+            return None
+        return method, library
+
+    def _summary(
+        self,
+        owner: str | None,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        functions: Mapping[_HelperKey, ast.FunctionDef | ast.AsyncFunctionDef],
+        summaries: Mapping[_HelperKey, _Wrapper],
+    ) -> _Wrapper | None:
+        """What ``function`` does with a URL parameter, when every request it forwards one to
+        agrees; ``None`` when it forwards none, or two that differ."""
+        stable = self._stable(function)
+        found: set[_Wrapper] = set()
+        for node in _own_scope(function.body):
+            if not isinstance(node, ast.Call):
+                continue
+            read = self._forwarded(node, stable, owner, function, functions, summaries)
+            if read is not None:
+                found.add(read)
+        return next(iter(found)) if len(found) == 1 else None
+
+    def _forwarded(
+        self,
+        call: ast.Call,
+        stable: set[str],
+        owner: str | None,
+        function: ast.FunctionDef | ast.AsyncFunctionDef,
+        functions: Mapping[_HelperKey, ast.FunctionDef | ast.AsyncFunctionDef],
+        summaries: Mapping[_HelperKey, _Wrapper],
+    ) -> _Wrapper | None:
+        """The request ``call`` makes with one of ``function``'s parameters as its URL."""
+
+        def parameter(node: ast.expr | None) -> str | None:
+            return node.id if isinstance(node, ast.Name) and node.id in stable else None
+
+        if any(isinstance(argument, ast.Starred) for argument in call.args):
+            return None
+        resolved = self._resolve(call.func)
+        if resolved is not None:
+            library, _, name = resolved.partition(".")
+            request = self._request_of(call, name) if library in _CLIENT_LIBRARIES else None
+            url = parameter(request[1]) if request is not None else None
+            if request is None or url is None:
+                return None
+            return _Wrapper(url, method=request[0], library=library)
+        verb = parameter(call.func) if isinstance(call.func, ast.Name) else None
+        if verb is not None:
+            url = parameter(_argument(call, 0, "url"))
+            return _Wrapper(url, verb=verb) if url is not None and url != verb else None
+        through = self._helper_call(call, owner, function, functions, summaries)
+        if through is None:
+            return None
+        summary, bound = through
+        url = parameter(bound.get(summary.url))
+        if url is None:
+            return None
+        if summary.method is not None:
+            return _Wrapper(url, method=summary.method, library=summary.library)
+        passed = bound.get(summary.verb) if summary.verb is not None else None
+        forwarded = parameter(passed)
+        if forwarded is not None:
+            return _Wrapper(url, verb=forwarded) if forwarded != url else None
+        request = self._helper_request(summary, bound)
+        if request is None:
+            return None
+        return _Wrapper(url, method=request[0], library=request[1])
 
     def _literal_references(
         self,
@@ -4810,6 +5453,152 @@ class PythonHttp:
             and id(node) not in attribute_objects
         }
         self._clients = {name: client for name, client in found.items() if name not in refuted}
+        self._self_calls = self._self_clients(tree, counts)
+
+    def _self_clients(self, tree: ast.Module, counts: Counter[str]) -> dict[int, _ClientInstance]:
+        """Each ``self.attr.method(...)`` call on a client object a class's ``__init__`` binds.
+
+        The class is module-level, bound once, with no base, keyword or attribute hook
+        (``__setattr__``, ``__getattr__``, ``__getattribute__``, ``__slots__``) that could
+        change what the attribute holds. Its ``__init__``, undecorated, binds
+        ``<receiver>.attr = <client>`` once, as a top-level statement, with the client read
+        as a module-level one is. Nothing anywhere in the module stores or deletes an
+        attribute of that name, the class body binds no such name, and the attribute is read
+        only to call or read through it -- never handed on, and never its hooks. The calls
+        read are in the class's undecorated methods, through their own first parameter, never
+        rebound; in ``__init__``, after the binding. A subclass elsewhere is not seen.
+        """
+        candidates: list[
+            tuple[
+                ast.Assign,
+                _ClientInstance,
+                ast.FunctionDef | ast.AsyncFunctionDef,
+                list[ast.FunctionDef | ast.AsyncFunctionDef],
+            ]
+        ] = []
+        for statement in tree.body:
+            if (
+                not isinstance(statement, ast.ClassDef)
+                or counts[statement.name] != 1
+                or statement.bases
+                or statement.keywords
+                or statement.decorator_list
+            ):
+                continue
+            body_names = {name for item in statement.body for name in _bound_names(item)}
+            if body_names & _ATTRIBUTE_HOOKS:
+                continue
+            methods = [
+                item
+                for item in statement.body
+                if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and all(self._instance_decorator(d, counts) for d in item.decorator_list)
+            ]
+            inits = [m for m in methods if m.name == "__init__" and not m.decorator_list]
+            if len(inits) != 1 or "__init__" in {
+                name
+                for item in statement.body
+                if item is not inits[0]
+                for name in _bound_names(item)
+            }:
+                continue
+            init = inits[0]
+            receiver = self._instance_parameter(init)
+            if receiver is None:
+                continue
+            for item in init.body:
+                if not (
+                    isinstance(item, ast.Assign)
+                    and len(item.targets) == 1
+                    and isinstance(item.targets[0], ast.Attribute)
+                    and _is_name(item.targets[0].value, receiver)
+                    and item.targets[0].attr not in body_names
+                ):
+                    continue
+                label = f"{receiver}.{item.targets[0].attr}"
+                client = self._client_instance(
+                    label, item.value, item.lineno, None, Counter({label: 1})
+                )
+                if client is not None:
+                    candidates.append((item, client, init, methods))
+        bindings = {id(item.targets[0]) for item, _, _, _ in candidates}
+        found: dict[int, _ClientInstance] = {}
+        for item, client, init, methods in candidates:
+            target = item.targets[0]
+            assert isinstance(target, ast.Attribute)
+            if not self._attribute_held(tree, target.attr, bindings):
+                continue
+            for method in methods:
+                own = self._instance_parameter(method)
+                if own is None:
+                    continue
+                for node in _own_scope(method.body):
+                    if (
+                        isinstance(node, ast.Call)
+                        and isinstance(node.func, ast.Attribute)
+                        and isinstance(node.func.value, ast.Attribute)
+                        and node.func.value.attr == target.attr
+                        and _is_name(node.func.value.value, own)
+                        and (method is not init or node.lineno > item.lineno)
+                    ):
+                        found[id(node)] = client
+        return found
+
+    def _instance_decorator(self, decorator: ast.expr, counts: Counter[str]) -> bool:
+        """Whether a method decorator still calls the method with the instance first.
+
+        ``property`` and a property's ``setter``/``getter``/``deleter``, and ``functools``'
+        ``cache``, ``lru_cache(...)`` and ``cached_property`` (imported from ``functools`` and
+        bound once, or as ``functools.<name>`` on ``import functools``); never
+        ``staticmethod``, ``classmethod`` or anything else.
+        """
+        node = decorator.func if isinstance(decorator, ast.Call) else decorator
+        if isinstance(node, ast.Name):
+            if node.id == "property":
+                return not isinstance(decorator, ast.Call) and counts["property"] == 0
+            return node.id in self._functools and node.id in _CACHING_DECORATORS
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            if node.attr in {"setter", "getter", "deleter"}:
+                return not isinstance(decorator, ast.Call)
+            return (
+                node.value.id == "functools"
+                and "functools" in self._functools
+                and node.attr in _CACHING_DECORATORS
+            )
+        return False
+
+    def _instance_parameter(self, method: ast.FunctionDef | ast.AsyncFunctionDef) -> str | None:
+        """A method's first positional parameter, when the method never rebinds it."""
+        positional = [*method.args.posonlyargs, *method.args.args]
+        if not positional:
+            return None
+        name = positional[0].arg
+        return name if name in self._stable(method) else None
+
+    @staticmethod
+    def _attribute_held(tree: ast.Module, attribute: str, bindings: set[int]) -> bool:
+        """Whether every store of any ``.attribute`` in the module is one of ``bindings`` (each
+        class's own ``__init__`` binding of a client), none deletes one, and every read
+        of one only reaches through it (``x.attr.get(...)``), never its hooks."""
+        through: set[int] = set()
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Attribute)
+                and isinstance(node.value, ast.Attribute)
+                and node.value.attr == attribute
+            ):
+                if node.attr in _HOOK_ATTRIBUTES or not isinstance(node.ctx, ast.Load):
+                    return False
+                through.add(id(node.value))
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Attribute) or node.attr != attribute:
+                continue
+            if not isinstance(node.ctx, ast.Load):
+                if id(node) not in bindings or isinstance(node.ctx, ast.Del):
+                    return False
+            elif id(node) not in through:
+                return False
+        return True
 
     def _client_instance(
         self,
@@ -4888,7 +5677,11 @@ class PythonHttp:
         )
 
     def _client_of(self, call: ast.Call) -> _ClientInstance | None:
-        """The client object ``name.method(...)`` is made on, where the name's binding holds."""
+        """The client object ``name.method(...)`` is made on, where the name's binding holds --
+        or ``self.attr.method(...)`` in a method of the class whose ``__init__`` binds it."""
+        found = self._self_calls.get(id(call))
+        if found is not None:
+            return found
         func = call.func
         if not (
             self._clients and isinstance(func, ast.Attribute) and isinstance(func.value, ast.Name)
@@ -4914,6 +5707,7 @@ class PythonHttp:
         if request is None:
             return []
         method, url_node, end = request
+        url_node = self._local_value(url_node)
         library = client.library
         url = static_string(url_node)
         if url is not None:
