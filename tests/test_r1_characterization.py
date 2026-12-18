@@ -49,7 +49,11 @@ from tests.r1_provider_corpus import (
     slug_of,
 )
 
-PUBLISHED = {OperationStatus.CALLED, OperationStatus.NO_INDEXED_CALLER}
+PUBLISHED = {
+    OperationStatus.CALLED,
+    OperationStatus.LINKED_CALLER,
+    OperationStatus.NO_INDEXED_CALLER,
+}
 NOTHING_JOINED = (
     "no request of this group matches a route this service serves: nothing would be joined"
 )

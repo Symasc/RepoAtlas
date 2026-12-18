@@ -524,12 +524,10 @@ _SESSION_USE = "def use():\n    return s.get('https://a.example/x')\n"
         _IMPORT + "client, other = httpx.Client(base_url='https://a.example'), 1\n" + _USE,
         _IMPORT + "if (client := httpx.Client(base_url='https://a.example')):\n    pass\n" + _USE,
         _IMPORT + "client = other = httpx.Client(base_url='https://a.example')\n" + _USE,
-        # Bound on a class or an instance: not a name a method can read.
+        # Bound on a class: not a name a method can read. (An instance's, bound in
+        # ``__init__``, is read through ``self``: see below.)
         "import httpx\nclass Api:\n    client = httpx.Client(base_url='https://a.example')\n"
         "    def use(self):\n        return client.get('/users')\n",
-        "import httpx\nclass Api:\n    def __init__(self):\n"
-        "        self.client = httpx.Client(base_url='https://a.example')\n"
-        "    def use(self):\n        return self.client.get('/users')\n",
         # Built inline: no name at all.
         "import httpx\ndef use():\n"
         "    return httpx.Client(base_url='https://a.example').get('/users')\n",
@@ -683,6 +681,211 @@ def test_a_star_import_after_the_client_makes_it_unknowable() -> None:
 
 def test_a_rebound_library_name_is_no_library() -> None:
     assert _http(_IMPORT + "httpx = None\n" + _CLIENT + _USE) == []
+
+
+# -- a URL held in a function local ---------------------------------------------------------
+
+
+def _keys(source: str) -> list[tuple[EdgeType, str, int, int, bool]]:
+    return sorted(
+        (r.edge_type, r.target_key, r.line_start, r.line_end, PENDING_FACT in r.meta)
+        for r in _http(source)
+    )
+
+
+@pytest.mark.parametrize(
+    ("setup", "bound", "call"),
+    [
+        ("import requests\n", "url = 'https://a.example/users/1'", "requests.get(url)"),
+        ("import requests\n", "url: str = f'https://a.example/users/{uid}'", "requests.put(url)"),
+        ("import requests\n", "url = f'http://{host}/users/{uid}'", "requests.get(url)"),
+        (
+            "import httpx\nclient = httpx.Client(base_url='https://api.example.com')\n",
+            "url = f'/users/{uid}'",
+            "client.get(url)",
+        ),
+    ],
+)
+def test_a_local_bound_once_before_the_call_is_read_as_its_value(
+    setup: str, bound: str, call: str
+) -> None:
+    # The binding and the call each keep their lines: the call's claim is at the call.
+    def use(first: str, call: str) -> str:
+        return f"{setup}def use(host, uid):\n    {first}\n    try:\n        return {call}\n"
+
+    value = bound.split("=", 1)[1].strip()
+    local = use(bound, call) + "    finally:\n        pass\n"
+    inline = use("pass", call.replace("url", value)) + "    finally:\n        pass\n"
+    assert _keys(local)
+    assert _keys(local) == _keys(inline)
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        "url = 'https://a.example/a'\n    url += '/b'\n    requests.get(url)",
+        "url = 'https://a.example/a'\n    url = 'https://a.example/b'\n    requests.get(url)",
+        "if flag:\n        url = 'https://a.example/a'\n    requests.get(url)",
+        "requests.get(url)\n    url = 'https://a.example/a'",
+        "global url\n    url = 'https://a.example/a'\n    requests.get(url)",
+        "url = 'https://a.example/a'\n    del url\n    requests.get(url)",
+        "for url in ['https://a.example/a']:\n        pass\n    requests.get(url)",
+        "url = 'https://a.example/a'\n    def inner():\n        return requests.get(url)",
+        "requests.get(param)",
+    ],
+)
+def test_a_local_not_proven_to_hold_one_value_is_not_read(body: str) -> None:
+    source = f"import requests\ndef use(flag, param='https://a.example/a'):\n    {body}\n"
+    assert _http(source) == []
+
+
+# -- a request made through a helper --------------------------------------------------------
+
+
+def test_a_helper_forwarding_its_url_parameter_makes_the_request_at_each_call() -> None:
+    source = """\
+    import requests
+
+
+    def fetch(url):
+        return requests.get(url, timeout=3)
+
+
+    def use():
+        return fetch("https://a.example/users/1")
+    """
+    assert {(r.edge_type, r.target_key, r.line_start) for r in _facts(source)} == {
+        (EdgeType.CALLS_HTTP_ENDPOINT, "GET https://a.example/users/1", 9),
+        (EdgeType.CALLS_HTTP_ROUTE, "GET /users/1", 9),
+    }
+    [claim] = _claims(source)
+    assert (claim.source_symbol, claim.line_start) == ("use", 9)
+
+
+def test_a_library_function_passed_through_methods_names_the_method() -> None:
+    source = """\
+    import requests
+
+
+    class Client:
+        def _send(self, method, url, data=None):
+            return method(url, data=data)
+
+        def _post(self, url, body):
+            return self._send(requests.post, url, data=body)
+
+        def write(self, gateway):
+            url = f"https://a.example/devices/{gateway}"
+            return self._post(url, {})
+    """
+    [claim] = _claims(source)
+    assert claim.target_key == "POST https://a.example/devices/{gateway}"
+    assert (claim.source_symbol, claim.line_start) == ("Client.write", 13)
+
+
+_FETCH = "import requests\ndef fetch(url):\n    return requests.get(url)\n"
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # Two requests that differ: which one a call makes is not one answer.
+        "import requests\ndef fetch(url):\n    requests.get(url)\n    requests.post(url)\n",
+        "import requests\ndef fetch(url):\n    url = url + '/x'\n    return requests.get(url)\n",
+        "import requests\n@cache\ndef fetch(url):\n    return requests.get(url)\n",
+        _FETCH + "fetch = other\n",
+        _FETCH + "def use():\n    fetch = other\n    return fetch('https://a.example/x')\n",
+        _FETCH + "def use(kw):\n    return fetch(**kw)\n",
+        _FETCH + "def use():\n    return fetch('https://a.example/x', 1)\n",
+        # A method is reached only through its own class's ``self``.
+        "import requests\nclass A:\n    def fetch(self, url):\n        return requests.get(url)\n"
+        "class B:\n    def use(self, a):\n        return a.fetch('https://a.example/x')\n",
+        # Five helpers deep is past the bound.
+        "import requests\ndef h0(url):\n    return requests.get(url)\n"
+        + "".join(f"def h{i}(url):\n    return h{i - 1}(url)\n" for i in range(1, 5)),
+    ],
+)
+def test_a_call_not_proven_to_reach_one_request_is_not_read(source: str) -> None:
+    call = "def use_last():\n    return h4('https://a.example/x')\n" if "h4" in source else ""
+    if "def use" not in source and not call:
+        call = "def use():\n    return fetch('https://a.example/x')\n"
+    assert _http(source + call) == []
+
+
+# -- a client an ``__init__`` binds on the instance, and ``urljoin`` ------------------------
+
+_SELF = """\
+import requests
+from functools import lru_cache
+from urllib.parse import urljoin
+
+
+class Source:
+    def __init__(self, base):
+        self.base = base
+        self.session = requests.Session()
+
+    @lru_cache(maxsize=8)
+    def load(self, name):
+        url = urljoin(self.base, f"/sources/{name}")
+        return self.session.get(url, timeout=5)
+
+    @property
+    def version(self):
+        return self.session.get(urljoin("https://t.example/api", "/version"))
+"""
+
+
+def test_a_client_bound_in_init_is_read_in_the_class_s_methods() -> None:
+    api = (
+        "import httpx\nclass Api:\n    def __init__(self):\n"
+        "        self.client = httpx.Client(base_url='https://a.example')\n"
+        "    def use(self):\n        return self.client.get('/users')\n"
+    )
+    [claim] = _claims(api)
+    assert (claim.target_key, claim.meta["client"]) == (
+        "GET https://a.example/users",
+        "self.client",
+    )
+    assert {(c.target_key, c.source_symbol, c.meta["client"]) for c in _claims(_SELF)} == {
+        ("GET {self.base}/sources/{name}", "Source.load", "self.session"),
+        # A rooted path keeps only the stated base's origin, as urljoin does.
+        ("GET https://t.example/version", "Source.version", "self.session"),
+    }
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        ("class Source:", "class Source(Base):"),
+        ("    @lru_cache(maxsize=8)\n", "    @staticmethod\n"),
+        ("    @property\n", "    @classmethod\n"),
+        (
+            "        self.base = base\n",
+            "        self.base = base\n        configure(self.session)\n",
+        ),
+        ("    def load(", "    def reset(self):\n        self.session = None\n\n    def load("),
+        (
+            "    def load(",
+            "    def hook(self):\n        self.session.hooks.clear()\n\n    def load(",
+        ),
+        ("    def load(", "    __setattr__ = object.__setattr__\n\n    def load("),
+    ],
+)
+def test_a_client_an_instance_may_not_hold_is_not_read(change: tuple[str, str]) -> None:
+    old, new = change
+    assert old in _SELF
+    source = _SELF.replace(old, new)
+    names = {c.source_symbol for c in _claims(source) if c.meta.get("client") == "self.session"}
+    # A decorator refuses its own method only; anything else refuses the client.
+    spared = {"staticmethod": {"Source.version"}, "classmethod": {"Source.load"}}
+    assert names == next((kept for word, kept in spared.items() if word in new), set())
+
+
+def test_a_join_onto_a_path_that_is_not_rooted_is_not_read() -> None:
+    source = "import requests\nfrom urllib.parse import urljoin\ndef f(b):\n"
+    assert _http(source + "    return requests.get(urljoin(b, 'users'))\n") == []
+    assert _http(source + "    return requests.get(urljoin(b, '//x.example/u'))\n") == []
 
 
 # -- the join -------------------------------------------------------------------------------
@@ -856,6 +1059,64 @@ def test_an_edit_to_a_clients_base_is_what_a_fresh_index_writes(
     sync_all(workspace, root)
     assert _decisions(workspace) == {**DECIDED, "by_client": SERVICE_UNMATCHED}
     assert_equals_fresh(workspace, settings, root, tmp_path, "fresh")
+
+
+#: ``requests`` is bound once, before a star import: only that star's module can say whether
+#: the name is still the library.
+STARRED = """\
+import requests
+from helpers import *
+
+
+def by_star(user_id):
+    return requests.get(f"https://accounts.example/api/users/{user_id}")
+"""
+
+
+def _star_decisions(workspace: Workspace) -> list[str]:
+    plan = ReferenceLinker(workspace.knowledge).prepare_global().http_crossings
+    rows = workspace.database.execute(
+        "SELECT u.id FROM unresolved_refs u JOIN entities s ON s.id = u.src_id"
+        " WHERE s.qualified_name = 'by_star'"
+    ).fetchall()
+    ids = {row["id"] for row in rows}
+    return [call.decision for call in plan.calls if call.claim.id in ids]
+
+
+def test_a_library_a_later_star_may_rebind_is_kept_only_when_the_star_cannot(
+    workspace: Workspace, settings: Settings, tmp_path: Path
+) -> None:
+    [claim] = _claims(STARRED)
+    assert (claim.meta["star_name"], json.loads(claim.meta["stars"])) == (
+        "requests",
+        [[2, "helpers"]],
+    )
+    assert _facts(STARRED) == []
+    portal = {"client.py": STARRED, "helpers.py": "TIMEOUT = 5\n"}
+    build(workspace, tmp_path, {"accounts": ACCOUNTS, "portal": portal})
+    root = tmp_path / "repos"
+    assert _star_decisions(workspace) == [LINKED]
+    # Once the star's module binds the name, the request may not be made through the library.
+    edit(root, "portal", "helpers.py", "requests = None\n")
+    sync_all(workspace, root)
+    assert _star_decisions(workspace) == []
+    assert_equals_fresh(workspace, settings, root, tmp_path, "fresh")
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        # The star comes first: the import after it is the last word, as before.
+        "from helpers import *\nimport requests\n",
+        # A second binding, or a conditional one, is no import a star alone leaves unproven.
+        "import requests\nrequests = requests\nfrom helpers import *\n",
+        "try:\n    import requests\nexcept ImportError:\n    requests = None\n"
+        "from helpers import *\n",
+    ],
+)
+def test_a_star_condition_is_recorded_only_for_a_lone_import_before_the_star(source: str) -> None:
+    call = "def f():\n    return requests.get('https://a.example/x')\n"
+    assert all("star_name" not in claim.meta for claim in _claims(source + call))
 
 
 # -- privacy --------------------------------------------------------------------------------

@@ -182,6 +182,49 @@ def test_a_concatenated_constant_names_the_route() -> None:
     assert two.meta["provenance"] == "composed"
 
 
+def test_an_item_of_a_literal_sequence_names_the_route() -> None:
+    source = d("""
+    from fastapi import APIRouter
+    VERSIONS = ["v1", "v2"]
+    PAIR = ("a", "b")
+    router = APIRouter()
+    @router.get(f"/svc/{VERSIONS[0]}/health")
+    def health(): ...
+    @router.get("/x/" + PAIR[-1])
+    def last(): ...
+    def version() -> str:
+        return VERSIONS[1]
+    """)
+    health, last = _roles(source, PYTHON_ROUTE)
+    assert health.target_key == "GET /svc/v1/health"
+    assert health.meta["path"] == '[["t", "/svc/"], ["t", "v1"], ["t", "/health"]]'
+    assert health.meta["values"] == '[["VERSIONS", 2]]'
+    assert last.target_key == "GET /x/b"
+    assert last.meta["values"] == '[["PAIR", 3]]'
+
+
+@pytest.mark.parametrize(
+    ("binding", "path", "reason"),
+    [
+        # A list read any other way could be changed, so none of its items is known.
+        ('V = ["v1"]\nV.append("v2")\n', '"/" + V[0]', "unsupported-expression"),
+        ('V = ["v1"]\nV[0] = "v2"\n', '"/" + V[0]', "unsupported-expression"),
+        ('V = ["v1"]\nregister(V)\n', '"/" + V[0]', "unsupported-expression"),
+        ('V = ["v1"]\nV = ["v2"]\n', '"/" + V[0]', "unsupported-expression"),
+        ('V = ("v1",)\n', '"/" + V[1]', "index-out-of-range"),
+        ('V = ("v1",)\nI = 0\n', '"/" + V[I]', "unsupported-expression"),
+        ('V = ("v1", NAME)\n', '"/" + V[0]', "unsupported-expression"),
+        ('V = ("v1",)\n', '"/" + V[0:1]', "unsupported-expression"),
+    ],
+)
+def test_an_item_of_an_unproven_sequence_is_refused(binding: str, path: str, reason: str) -> None:
+    source = f"{ROUTER}{binding}router = APIRouter()\n@router.get({path})\ndef h(): ...\n"
+    http, found = _read(source)
+    assert found == []
+    assert _reasons(http.path_refusals) == [reason]
+    assert _roles(source, PYTHON_ROUTE) == []
+
+
 def _chain(last: int) -> str:
     rows = ['C0 = "/c0"', *(f'C{i} = f"{{C{i - 1}}}/{i}"' for i in range(1, last + 1))]
     route = f"router = APIRouter()\n@router.get(C{last})\ndef h(): ...\n"
@@ -880,8 +923,8 @@ def test_the_reader_executes_and_imports_nothing() -> None:
     )
 
 
-def test_the_parser_version_is_35() -> None:
-    assert PythonParser.version == f"35+{interpreter_tag()}"
+def test_the_parser_version_is_39() -> None:
+    assert PythonParser.version == f"39+{interpreter_tag()}"
 
 
 # -- the global pass --------------------------------------------------------------------------

@@ -31,7 +31,7 @@ None of these proves runtime reachability. Do not invent a deployment, a public 
 - `matched`: a route indexed as served in this repository has the request's method and shape. Compatibility only.
 - `ambiguous`: the path is established, the method is not.
 - `no_indexed_handler`: nothing indexed in *this* repository matches. It does not mean the backend lacks one. Check `declared_matches`, `coverage.limitations` and the `unresolved` rows, then try global discovery.
-- `called` / `no_indexed_caller` apply the same rule on the provider side. `declared` means no proven application mounts the route.
+- `called` / `no_indexed_caller` likewise for providers; `linked_caller`: a linked request (any repository) reaches it, listed in `crossings`. `declared`: no proven mount.
 - A literal never matches a parameter: `/users/42` selects neither `/users/{id}` nor `/users/${id}`.
 - Several providers for one route are all candidates. Name them all.
 

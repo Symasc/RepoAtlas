@@ -39,7 +39,11 @@ from tests.r1_provider_corpus import (
 )
 from tests.r1_superseded import SUPERSEDED, problems
 
-PUBLISHED = {OperationStatus.CALLED, OperationStatus.NO_INDEXED_CALLER}
+PUBLISHED = {
+    OperationStatus.CALLED,
+    OperationStatus.LINKED_CALLER,
+    OperationStatus.NO_INDEXED_CALLER,
+}
 
 
 @pytest.fixture(scope="module")

@@ -272,6 +272,7 @@ def build_inventory(
     edges: Sequence[HttpEdgeRow],
     parsers: Mapping[str, str | None],
     joined: Sequence[HttpCallDecisionRow] = (),
+    arriving: Sequence[HttpCallDecisionRow] = (),
     slugs: Mapping[int, str] | None = None,
     crossings_built: bool = False,
     include_diagnostics: bool = False,
@@ -280,7 +281,9 @@ def build_inventory(
 
     ``joined`` are the stored join decisions of this repository's requests; their
     handlers and callers must be in ``entities``, and every repository their chains
-    name in ``slugs``.
+    name in ``slugs``. ``arriving`` are the stored ``linked`` decisions, from any
+    repository, whose handler is in this one (:func:`arriving_decisions`): each is shown on
+    the provider row it reached, under the same rules.
 
     With ``include_diagnostics`` (R1) every provider row also carries its lifecycle, the
     recognized route declarations the plan neither serves nor lists as declared are added as
@@ -419,6 +422,7 @@ def build_inventory(
     drafts = _crossed(drafts, joined, entities, slugs or {}, package)
 
     # -- providers ------------------------------------------------------------------------
+    arrived = _arrived(arriving, entities, slugs or {})
     reaching: dict[str, list[OperationCounterpart]] = {}
     for draft in drafts:
         row = draft.operation
@@ -464,6 +468,7 @@ def build_inventory(
                     entity=entity,
                     package=package(path),
                     reaching=reaching,
+                    arrived=arrived,
                     composed=composed,
                 )
                 if include_diagnostics:
@@ -520,6 +525,7 @@ def build_inventory(
             ),
             package=package(edge.path),
             reaching=reaching,
+            arrived=arrived,
             composed=edge.line_start is None,
         )
         if include_diagnostics:
@@ -1105,14 +1111,22 @@ def _provider(
     entity: EntityIdentity | None,
     package: str | None,
     reaching: Mapping[str, list[OperationCounterpart]],
+    arrived: Mapping[tuple[str, str], list[HttpCrossing]],
     composed: bool,
 ) -> Draft:
     method, _, route = body.partition(" ")
     callers = _unique(reaching.get(body, []))
+    linked = arrived.get((entity.key, http.route_key(body)), []) if entity else []
+    if callers:
+        status = OperationStatus.CALLED
+    elif linked:
+        status = OperationStatus.LINKED_CALLER
+    else:
+        status = OperationStatus.NO_INDEXED_CALLER
     return Draft(
         operation=HttpOperation(
             role="provider",
-            status=OperationStatus.CALLED if callers else OperationStatus.NO_INDEXED_CALLER,
+            status=status,
             method=method,
             route=route,
             path=path,
@@ -1124,9 +1138,71 @@ def _provider(
             counterparts=tuple(callers[:MAX_COUNTERPARTS]),
             counterpart_count=len(callers),
             composed=composed,
+            crossings=tuple(sorted(linked, key=lambda c: c.decision_ref)),
         ),
         qualified_name=entity.qualified_name if entity else None,
     )
+
+
+def arriving_decisions(
+    decisions: Iterable[HttpCallDecisionRow], repository_id: int
+) -> list[HttpCallDecisionRow]:
+    """The stored ``linked`` decisions whose proven handler is in ``repository_id``, whichever
+    repository made the request."""
+    found: list[HttpCallDecisionRow] = []
+    for row in decisions:
+        if row.decision != CrossingStatus.LINKED:
+            continue
+        handler = next(
+            (
+                hop
+                for hop in http_chain.chain_from_json(row.chain_json)
+                if hop.kind == http_chain.HANDLER and hop.status == http_chain.PROVEN
+            ),
+            None,
+        )
+        if handler is not None and any(p.repo_id == repository_id for p in handler.provenance):
+            found.append(row)
+    return found
+
+
+def _arrived(
+    decisions: Sequence[HttpCallDecisionRow],
+    entities: Mapping[int, EntityIdentity],
+    slugs: Mapping[int, str],
+) -> dict[tuple[str, str], list[HttpCrossing]]:
+    """Each arriving link by the provider row it reached: (handler key, route key).
+
+    One handler entity may serve many routes (an oas3-tools controllers object does), so the
+    route is part of the key: the endpoint the link joined, less the deployment's base path.
+    A link whose route cannot be read that way is on no row.
+    """
+    found: dict[tuple[str, str], list[HttpCrossing]] = {}
+    for row in decisions:
+        crossing = _crossing(row, entities, slugs)
+        route = _linked_route(row)
+        if crossing.handler is None or route is None:
+            continue
+        found.setdefault((crossing.handler, route), []).append(crossing)
+    return found
+
+
+def _linked_route(row: HttpCallDecisionRow) -> str | None:
+    """The route key a linked decision reached: its endpoint's path below its deployment.
+
+    Either may stand on an origin the source does not state (``{…}``, from a scoped
+    declaration); the path is read after it, as :func:`_path_of` reads a request's."""
+    evidence = json.loads(row.evidence_json or "{}")
+    method, _, url = str(evidence.get("endpoint", "")).partition(" ")
+    path = _path_of(url)
+    if not method or not path:
+        return None
+    base = _path_of(str(evidence.get("deployment", ""))).rstrip("/")
+    if base:
+        if not (path == base or path.startswith(base + "/")):
+            return None
+        path = path[len(base) :] or "/"
+    return http.route_key(f"{method} {path}")
 
 
 def _unique(items: Iterable[OperationCounterpart]) -> list[OperationCounterpart]:
@@ -1167,6 +1243,9 @@ def selected(
     for draft in drafts:
         row = draft.operation
         if request.decision_ref is not None:
+            # The request's own row: a provider row showing the link it reached is not it.
+            if row.role != "caller":
+                continue
             named = tuple(c for c in row.crossings if c.decision_ref == request.decision_ref)
             if not named:
                 continue
@@ -1174,7 +1253,11 @@ def selected(
                 row = row.model_copy(update={"crossings": named})
                 draft = replace(draft, operation=row)
         if crossing:
-            kept = tuple(c for c in row.crossings if c.status in crossing)
+            kept = (
+                tuple(c for c in row.crossings if c.status in crossing)
+                if row.role == "caller"
+                else ()
+            )
             if not kept:
                 continue
             if len(kept) != len(row.crossings):
@@ -1245,7 +1328,14 @@ def summarize(drafts: Sequence[Draft]) -> OperationSummary:
         by_status=dict(sorted(Counter(d.operation.status.value for d in drafts).items())),
         by_role=dict(sorted(Counter(d.operation.role for d in drafts).items())),
         by_crossing=dict(
-            sorted(Counter(c.status.value for d in drafts for c in d.operation.crossings).items())
+            sorted(
+                Counter(
+                    c.status.value
+                    for d in drafts
+                    if d.operation.role == "caller"
+                    for c in d.operation.crossings
+                ).items()
+            )
         ),
     )
 
@@ -1277,9 +1367,11 @@ def coverage(
     limitations = [
         CoverageLimitation(
             code="same_repository_only",
-            note="A row's status considers only this repository's routes and callers; "
+            note="A row's route match considers only this repository's routes and callers; "
             "other repositories' routes on the shared nodes are reached with "
-            "relationships. Crossings are the workspace join's stored decisions.",
+            "relationships. Crossings are the workspace join's stored decisions: a "
+            "provider row lists the linked requests, from any repository, that reached it "
+            "(status linked_caller when no caller here matches).",
         )
     ]
     if not inventory.crossings_built:

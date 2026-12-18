@@ -7,8 +7,11 @@ differs and is not listed, a listed entry that does not differ, an entry added o
 not listed: each is a problem to escalate, never a reason to widen the list.
 
 The expected differences are the frozen ones: the declaration line of a composed NestJS route
-(F1: ``declared_at`` 5 in the plan, a handler in the preview) and the state of a declaration of a
-service that serves only promoted routes (F2: applied, joined, the request linked).
+(F1: ``declared_at`` 5 in the plan, a handler in the preview), the state of a declaration of a
+service that serves only promoted routes (F2: applied, joined, the request linked), and -- in every
+corpus's inventories -- a provider row showing the linked requests that reached it (its
+``crossings``, status ``linked_caller`` where no caller of its own repository matches) with the
+``same_repository_only`` note saying so.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import copy
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
 #: The shop controller's route decorator is on line 5 of ``src/shop.controller.ts``.
@@ -244,6 +248,98 @@ _PLANS = Rule(
     }
 )
 
+
+# -- every corpus: a provider row shows the links that reached it ---------------------------------
+
+#: The ``same_repository_only`` note, pinned and now: a provider row now lists arriving links.
+_NOTE_THEN = (
+    "A row's status considers only this repository's routes and callers; other repositories' "
+    "routes on the shared nodes are reached with relationships. Crossings are the workspace "
+    "join's stored decisions."
+)
+_NOTE_NOW = (
+    "A row's route match considers only this repository's routes and callers; other "
+    "repositories' routes on the shared nodes are reached with relationships. Crossings are the "
+    "workspace join's stored decisions: a provider row lists the linked requests, from any "
+    "repository, that reached it (status linked_caller when no caller here matches)."
+)
+
+
+def _without_arriving_links(then: Any, now: Any) -> Any | None:
+    """``now`` with this change undone, or ``None`` when it changed anything else.
+
+    Allowed, and nothing more: the note's text; a provider row that was ``no_indexed_caller``
+    becoming ``linked_caller`` with crossings, every one a ``linked`` decision; and the status
+    counts moving with those rows.
+    """
+    undone = copy.deepcopy(now)
+    for limitation in undone.get("coverage", {}).get("limitations", []):
+        if limitation.get("code") == "same_repository_only":
+            if limitation.get("note") != _NOTE_NOW:
+                return None
+            limitation["note"] = _NOTE_THEN
+    rows, pinned = undone.get("operations", []), then.get("operations", [])
+    if len(rows) != len(pinned):
+        return None
+    moved = 0
+    for row, old in zip(rows, pinned, strict=True):
+        if row.get("status") != "linked_caller":
+            continue
+        crossings = row.pop("crossings", [])
+        if (
+            row.get("role") != "provider"
+            or old.get("status") != "no_indexed_caller"
+            or not crossings
+            or any(crossing.get("status") != "linked" for crossing in crossings)
+        ):
+            return None
+        row["status"] = "no_indexed_caller"
+        moved += 1
+    by_status = undone.get("summary", {}).get("by_status", {})
+    if moved:
+        if by_status.pop("linked_caller", None) != moved:
+            return None
+        by_status["no_indexed_caller"] = by_status.get("no_indexed_caller", 0) + moved
+        undone["summary"]["by_status"] = dict(sorted(by_status.items()))
+    return undone
+
+
+def _links_shown(inner: Check | None = None) -> Check:
+    """The golden inventory, but for arriving links shown on provider rows -- and, when given,
+    what ``inner`` allows besides."""
+
+    def check(then: Any, now: Any) -> bool:
+        undone = _without_arriving_links(then, now)
+        if undone is None:
+            return False
+        return inner(then, undone) if inner is not None else bool(undone == then)
+
+    return check
+
+
+def _operations(corpus: str, inner: dict[str, Check] | None = None) -> Rule:
+    """Every pinned inventory of ``corpus`` carries the note, so each one changes."""
+    golden = json.loads(_GOLDEN.read_text(encoding="utf-8"))
+    slugs = golden["corpora"][corpus]["operations"]
+    return Rule(changed={slug: _links_shown((inner or {}).get(slug)) for slug in slugs})
+
+
+_GOLDEN = Path(__file__).parent / "data" / "r1_golden.json"
+_CORPORA = (
+    "connections",
+    "fan",
+    "fastify",
+    "flask",
+    "neg",
+    "nest",
+    "nest-declared",
+    "oas",
+    "py",
+    "py2",
+    "pybounds",
+    "ts",
+)
+
 #: (corpus, section) -> what may differ. A pair that is not here must equal the golden.
 ALLOWED: dict[tuple[str, str], Rule] = {
     ("nest", "plans"): _PLANS,
@@ -273,10 +369,16 @@ ALLOWED: dict[tuple[str, str], Rule] = {
         }
     ),
     ("nest-declared", "edges"): Rule(added=(_a_handler_edge_for_the_shop_request,)),
-    ("nest-declared", "operations"): Rule(changed={"buyer3": _the_shop_crossing_is_linked}),
     ("nest-declared", "worklist"): Rule(
         changed={"worklist": _the_worklist_counts_one_request_linked}
     ),
+    **{
+        (corpus, "operations"): _operations(
+            corpus,
+            {"buyer3": _the_shop_crossing_is_linked} if corpus == "nest-declared" else None,
+        )
+        for corpus in _CORPORA
+    },
 }
 
 #: The pairs the golden comparison alone cannot pass any more.
